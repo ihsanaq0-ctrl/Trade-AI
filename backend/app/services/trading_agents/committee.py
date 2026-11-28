@@ -1,15 +1,14 @@
 """
-TradingAgents Committee Orchestrator
-Inspired by TauricResearch/TradingAgents multi-agent financial deliberation framework.
+TradingAgents Quantitative Committee Orchestrator
+Rule-based multi-analyst scoring & consensus engine (no external LLM calls).
 
-Orchestrates 6 specialized agents:
-1. Technical Analyst
-2. Fundamental Analyst
-3. Sentiment Analyst
-4. Bull Researcher
-5. Bear Researcher
-6. Risk Manager
-7. Portfolio Manager (Lead Decision Maker)
+Evaluates 6 specialized rule modules:
+1. Technical Analyst (SMA20/SMA50, RSI, ATR structure)
+2. Fundamental Macro Regime Analyst
+3. Sentiment / Overextension Filter
+4. Bull Scenario Evaluator
+5. Bear Scenario Evaluator
+6. Risk Manager & Portfolio Consensus
 """
 
 import os

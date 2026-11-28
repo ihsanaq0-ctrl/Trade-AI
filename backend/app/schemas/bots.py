@@ -2,7 +2,7 @@ from pydantic import BaseModel
 from typing import Optional, Any
 
 class BotCreate(BaseModel):
-    account_id: str
+    account_id: Optional[str] = None
     strategy: str
     pair: str = "EURUSD"
     timeframe: str = "H1"
@@ -26,7 +26,7 @@ class BotUpdate(BaseModel):
 class BotOut(BaseModel):
     id: str
     user_id: str
-    account_id: str
+    account_id: Optional[str] = None
     strategy: str
     status: str
     pair: str

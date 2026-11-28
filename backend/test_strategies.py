@@ -133,9 +133,9 @@ async def main():
     tests = [
         ("Smart Money (uptrend)", SmartMoneyStrategy(swing_lookback=5, min_rr=3.0), uptrend),
         ("Smart Money (downtrend)", SmartMoneyStrategy(swing_lookback=5, min_rr=3.0), downtrend),
-        ("Mirror (uptrend)", MirrorStrategy(swing_lookback=5, zone_tolerance=0.001, min_rr=2.0), uptrend),
-        ("Classic (uptrend)", ClassicStrategy(swing_lookback=5, zone_width_pct=0.0015, min_touches=2, min_rr=2.0), uptrend),
-        ("Scalp (KZ data)", ScalpStrategy(min_rr=1.5, max_trades_per_session=3), scalp_data),
+        ("Mirror (uptrend)", MirrorStrategy(swing_lookback=5, eq_zone_atr_mult=0.25, min_rr=2.0), uptrend),
+        ("Classic (uptrend)", ClassicStrategy(swing_lookback=5, zone_atr_multiplier=0.5, min_touches=2, min_rr=2.0), uptrend),
+        ("Scalp (KZ data)", ScalpStrategy(min_rr=1.5, max_daily_trades=3), scalp_data),
     ]
 
     for name, bot, data in tests:
@@ -146,7 +146,7 @@ async def main():
             print(f"    {r}")
 
     # Confluence is stricter — test with more data and all agreed directions
-    conf = FullConfluenceStrategy(swing_lookback=5, min_rr=4.0, zone_tolerance=0.0015)
+    conf = FullConfluenceStrategy(min_rr=2.0)
     conf_data = build_trend_data(up=True, length=200)
 
     # Manually adjust timestamps to be during London KZ

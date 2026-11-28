@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useCallback } from 'react'
 import {
   TrendingUp, DollarSign, Target, BarChart3,
   ArrowUpRight, AlertCircle, RefreshCw
@@ -9,6 +9,7 @@ import {
   Pie, Cell
 } from 'recharts'
 import api from '../api'
+import { useVisibilityPolling } from '../hooks/useVisibilityPolling'
 
 const timeframes = ['1W', '1M', '3M', '6M', '1Y', 'ALL']
 const PIE_COLORS = ['#10b981', '#f43f5e']
@@ -18,12 +19,10 @@ export default function Analytics({ session }) {
   const [stats, setStats] = useState(null)
   const [equityCurve, setEquityCurve] = useState([])
   const [byStrategy, setByStrategy] = useState([])
-  const [byPair, setByPair] = useState([])
   const [monthly, setMonthly] = useState([])
   const [trades, setTrades] = useState([])
   const [livePositions, setLivePositions] = useState([])
   const [floatingPnl, setFloatingPnl] = useState(0)
-  const [loading, setLoading] = useState(true)
   const [syncing, setSyncing] = useState(false)
   const [apiError, setApiError] = useState(null)
 
@@ -42,12 +41,10 @@ export default function Analytics({ session }) {
     }
   }, [])
 
-  const loadSummary = useCallback((cancelledRef = { current: false }, silent = false) => {
+  const loadSummary = useCallback((silent = false) => {
     if (!session?.access_token) {
-      setLoading(false)
       return Promise.resolve()
     }
-    if (!silent) setLoading(true)
     const headers = { 'Authorization': `Bearer ${session.access_token}` }
     const range = getDateRange(timeframe)
     const params = new URLSearchParams()
@@ -58,7 +55,6 @@ export default function Analytics({ session }) {
 
     return api.get(`/api/analytics/summary${qStr}`, { headers })
       .then((summary) => {
-        if (cancelledRef.current) return
         setApiError(null)
         const s = summary?.overview || {}
         setStats({
@@ -75,14 +71,13 @@ export default function Analytics({ session }) {
         })
         setEquityCurve(Array.isArray(summary?.equity_curve) ? summary.equity_curve : [])
         setByStrategy(Array.isArray(summary?.by_strategy) ? summary.by_strategy : [])
-        setByPair(Array.isArray(summary?.by_pair) ? summary.by_pair : [])
         setMonthly(Array.isArray(summary?.monthly) ? summary.monthly : [])
         setTrades(Array.isArray(summary?.trades) ? summary.trades : [])
         setLivePositions(Array.isArray(summary?.live_positions) ? summary.live_positions : [])
         setFloatingPnl(Number(summary?.floating_pnl || 0))
       })
       .catch(() => {
-        if (cancelledRef.current || silent) return
+        if (silent) return
         setApiError('Backend offline')
         setStats({
           total_trades: 0,
@@ -98,32 +93,20 @@ export default function Analytics({ session }) {
         })
         setEquityCurve([])
         setByStrategy([])
-        setByPair([])
         setMonthly([])
         setTrades([])
         setLivePositions([])
       })
-      .finally(() => {
-        if (!cancelledRef.current) setLoading(false)
-      })
   }, [session, timeframe, getDateRange])
 
-  useEffect(() => {
-    const ref = { current: false }
-    loadSummary(ref, false)
-    const timer = setInterval(() => loadSummary(ref, true), 5000)
-    return () => {
-      ref.current = true
-      clearInterval(timer)
-    }
-  }, [loadSummary])
+  useVisibilityPolling(useCallback(() => loadSummary(true), [loadSummary]), 12000, Boolean(session?.access_token))
 
   const handleSyncMt5 = async () => {
     if (!session?.access_token) return
     setSyncing(true)
     try {
       await api.post('/api/trades/sync-mt5', {}, { headers: { Authorization: `Bearer ${session.access_token}` } })
-      await loadSummary()
+      await loadSummary(false)
     } catch {
       // ignore if MT5 offline
     } finally {
@@ -342,30 +325,36 @@ export default function Analytics({ session }) {
           <h2 style={{ fontSize: '15px', fontWeight: '700', color: '#ffffff', marginBottom: '16px' }}>
             Account Equity Growth
           </h2>
-          <div style={{ width: '100%', height: '240px' }}>
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={equityCurve.length > 0 ? equityCurve : []}>
-                <defs>
-                  <linearGradient id="eqGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#3b5bf5" stopOpacity={0.4} />
-                    <stop offset="95%" stopColor="#3b5bf5" stopOpacity={0.0} />
-                  </linearGradient>
-                </defs>
-                <CartesianGrid strokeDasharray="3 3" stroke="#1c2233" vertical={false} />
-                <XAxis dataKey="date" stroke="#334155" tick={{ fill: '#64748b', fontSize: 11 }} />
-                <YAxis
-                  stroke="#334155"
-                  tick={{ fill: '#64748b', fontSize: 11 }}
-                  tickFormatter={v => Math.abs(v) >= 1000 ? `$${(v / 1000).toFixed(1)}k` : `$${Number(v).toFixed(0)}`}
-                />
-                <Tooltip
-                  contentStyle={{ background: '#0d1017', border: '1px solid #252d43', borderRadius: '8px', color: '#fff' }}
-                  formatter={(val) => [`$${Number(val).toLocaleString()}`, 'Equity']}
-                />
-                <Area type="monotone" dataKey="equity" stroke="#3b5bf5" strokeWidth={2.5} fill="url(#eqGrad)" />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
+          {equityCurve.length === 0 ? (
+            <div style={{ height: '240px', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b', fontSize: '13px', border: '1px dashed #1c2233', borderRadius: '12px' }}>
+              No closed trades yet for this timeframe.
+            </div>
+          ) : (
+            <div style={{ width: '100%', height: '240px' }}>
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={equityCurve}>
+                  <defs>
+                    <linearGradient id="eqGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#3b5bf5" stopOpacity={0.4} />
+                      <stop offset="95%" stopColor="#3b5bf5" stopOpacity={0.0} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#1c2233" vertical={false} />
+                  <XAxis dataKey="date" stroke="#334155" tick={{ fill: '#64748b', fontSize: 11 }} />
+                  <YAxis
+                    stroke="#334155"
+                    tick={{ fill: '#64748b', fontSize: 11 }}
+                    tickFormatter={v => Math.abs(v) >= 1000 ? `$${(v / 1000).toFixed(1)}k` : `$${Number(v).toFixed(0)}`}
+                  />
+                  <Tooltip
+                    contentStyle={{ background: '#0d1017', border: '1px solid #252d43', borderRadius: '8px', color: '#fff' }}
+                    formatter={(val) => [`$${Number(val).toLocaleString()}`, 'Equity']}
+                  />
+                  <Area type="monotone" dataKey="equity" stroke="#3b5bf5" strokeWidth={2.5} fill="url(#eqGrad)" />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          )}
         </div>
 
         {/* Win / Loss Distribution */}

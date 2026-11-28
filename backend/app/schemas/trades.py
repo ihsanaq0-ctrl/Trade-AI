@@ -8,13 +8,14 @@ class TradeOut(BaseModel):
     account_id: Optional[str] = None
     bot_id: Optional[str] = None
     strategy: Optional[str] = None
-    pair: str
-    type: str
-    lot_size: float
+    symbol: str
+    direction: str
+    volume: float
     open_price: float
     close_price: Optional[float] = None
     profit: Optional[float] = None
     pips: Optional[float] = None
+    ticket: Optional[str] = None
     status: str
     opened_at: str
     closed_at: Optional[str] = None

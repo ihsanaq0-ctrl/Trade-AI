@@ -1,9 +1,8 @@
-import { useState, useEffect } from 'react'
+import { useState, useCallback, useRef, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   Eye, EyeOff, TrendingUp, TrendingDown, ArrowUpRight,
-  ArrowDownLeft, DollarSign, Sparkles, X, Info,
-  ChevronDown, Cpu, Shield, Clock, CheckCircle2, ArrowRight,
+  ArrowDownLeft, X, Shield,
   Target, Activity, Zap, Layers, AlertTriangle
 } from 'lucide-react'
 import {
@@ -12,7 +11,8 @@ import {
 } from 'recharts'
 import api from '../api'
 import { fetchLiveMarketData, DEFAULT_TOP_PAIRS } from '../services/marketData'
-import { useToast } from '../components/Toast'
+import { useToast } from '../hooks/useToast'
+import { useVisibilityPolling } from '../hooks/useVisibilityPolling'
 
 export default function Dashboard({ session }) {
   const navigate = useNavigate()
@@ -38,76 +38,70 @@ export default function Dashboard({ session }) {
 
   const uid = session?.user?.id || 'guest'
 
-  // Fetch real-time live market pairs + fast single-shot & live-polled MT5 telemetry
+  const isMountedRef = useRef(true)
   useEffect(() => {
-    let isMounted = true
+    isMountedRef.current = true
+    return () => { isMountedRef.current = false }
+  }, [])
 
-    const loadMarkets = async () => {
-      try {
-        const data = await fetchLiveMarketData()
-        if (isMounted) setMarketData(data.overview)
-      } catch {}
+  const loadMarkets = useCallback(async () => {
+    try {
+      const data = await fetchLiveMarketData()
+      if (isMountedRef.current) setMarketData(data.overview)
+    } catch {
+      // ignore transient quote error
     }
+  }, [])
 
-    const loadTelemetry = () => {
-      if (!session?.access_token) return
-      const headers = { Authorization: `Bearer ${session.access_token}` }
+  const loadTelemetry = useCallback(() => {
+    if (!session?.access_token) return
+    const headers = { Authorization: `Bearer ${session.access_token}` }
 
-      Promise.all([
-        api.get('/api/markets/active-account', { headers }).catch(() => null),
-        api.get('/api/analytics/summary?limit=15', { headers }).catch(() => null),
-        api.get('/api/bots', { headers }).catch(() => null),
-      ]).then(([accData, summaryData, botsData]) => {
-        if (!isMounted) return
+    Promise.all([
+      api.get('/api/markets/active-account', { headers }).catch(() => null),
+      api.get('/api/analytics/summary?limit=15', { headers }).catch(() => null),
+      api.get('/api/bots', { headers }).catch(() => null),
+    ]).then(([accData, summaryData, botsData]) => {
+      if (!isMountedRef.current) return
 
-        if (accData && accData.connected && accData.login) {
-          setAccount(accData)
-        } else {
-          setAccount(null)
+      if (accData && accData.connected && accData.login) {
+        setAccount(accData)
+      } else {
+        setAccount(null)
+      }
+
+      if (summaryData) {
+        const ov = summaryData.overview || {}
+        setAnalytics({
+          grossProfit: Number(ov.gross_profit) || 0,
+          grossLoss: Number(ov.gross_loss) || 0,
+          netProfit: Number(ov.total_profit) || 0,
+          totalTrades: Number(ov.total_trades) || 0,
+          winRate: Number(ov.win_rate) || 0,
+          profitFactor: Number(ov.profit_factor) || 0
+        })
+        if (Array.isArray(summaryData.equity_curve)) {
+          setEquityCurve(summaryData.equity_curve)
         }
-
-        if (summaryData) {
-          const ov = summaryData.overview || {}
-          setAnalytics({
-            grossProfit: Number(ov.gross_profit) || 0,
-            grossLoss: Number(ov.gross_loss) || 0,
-            netProfit: Number(ov.total_profit) || 0,
-            totalTrades: Number(ov.total_trades) || 0,
-            winRate: Number(ov.win_rate) || 0,
-            profitFactor: Number(ov.profit_factor) || 0
-          })
-          if (Array.isArray(summaryData.equity_curve)) {
-            setEquityCurve(summaryData.equity_curve)
-          }
-          if (summaryData.drawdown) {
-            setDrawdown(summaryData.drawdown)
-          }
-          if (Array.isArray(summaryData.trades)) {
-            setLiveTrades(summaryData.trades)
-          }
-          if (Array.isArray(summaryData.live_positions)) {
-            setLivePositions(summaryData.live_positions)
-          }
+        if (summaryData.drawdown) {
+          setDrawdown(summaryData.drawdown)
         }
-
-        if (Array.isArray(botsData)) {
-          setUserBots(botsData)
+        if (Array.isArray(summaryData.trades)) {
+          setLiveTrades(summaryData.trades)
         }
-      })
-    }
+        if (Array.isArray(summaryData.live_positions)) {
+          setLivePositions(summaryData.live_positions)
+        }
+      }
 
-    loadMarkets()
-    loadTelemetry()
-
-    const marketTimer = setInterval(loadMarkets, 8000)
-    const liveTimer = setInterval(loadTelemetry, 4000)
-
-    return () => {
-      isMounted = false
-      clearInterval(marketTimer)
-      clearInterval(liveTimer)
-    }
+      if (Array.isArray(botsData)) {
+        setUserBots(botsData)
+      }
+    })
   }, [session])
+
+  useVisibilityPolling(loadMarkets, 15000, true)
+  useVisibilityPolling(loadTelemetry, 10000, Boolean(session?.access_token))
 
   const handleCloseLivePosition = async (ticket) => {
     setClosingTicket(ticket)
@@ -155,7 +149,6 @@ export default function Dashboard({ session }) {
   const strokeOffset = 125.6 * (1 - gaugePercent)
   const riskColor = currentDd < 5 ? '#10b981' : (currentDd < 10 ? '#f59e0b' : '#f43f5e')
   const riskTitle = currentDd < 5 ? 'Capital Protected' : (currentDd < 10 ? 'Moderate Exposure' : 'High Drawdown Alert')
-  const riskDesc = currentDd < 5 ? 'Drawdown is under 5.0%. Margin exposure is optimal.' : 'Drawdown elevated. Monitor active bot positions.'
 
   // Real User Algorithmic Bots (instead of hardcoded fake statuses)
   const strategyPalette = {
@@ -910,13 +903,15 @@ export default function Dashboard({ session }) {
                     const isOpen = (t.status || 'open').toLowerCase() === 'open'
                     return (
                       <tr key={t.id || t.ticket || idx} style={{ borderBottom: '1px solid #161b2a' }}>
-                        <td style={{ padding: '10px 10px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                          <span style={{ fontWeight: '600', color: '#f8fafc' }}>{t.symbol || t.pair || 'TRADE'}</span>
-                          {t.current_price && (
-                            <span style={{ fontSize: '10px', color: '#64748b' }}>
-                              {t.open_price} → {t.current_price}
-                            </span>
-                          )}
+                        <td style={{ padding: '10px 10px' }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                            <span style={{ fontWeight: '600', color: '#f8fafc' }}>{t.symbol || t.pair || 'TRADE'}</span>
+                            {t.current_price && (
+                              <span style={{ fontSize: '10px', color: '#64748b' }}>
+                                {t.open_price} → {t.current_price}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td style={{ padding: '10px 10px', color: (t.direction || t.type || '').toUpperCase() === 'BUY' ? '#10b981' : '#f43f5e', fontWeight: '600' }}>
                           {(t.direction || t.type || 'BUY').toUpperCase()}

@@ -6,12 +6,14 @@ import {
   Settings as SettingsIcon, LogOut, ArrowLeft, Save
 } from 'lucide-react'
 import { supabase } from '../supabase'
-import { useToast } from '../components/Toast'
+import { useToast } from '../hooks/useToast'
+import { useLogout } from '../hooks/useLogout'
 import api from '../api'
 
 export default function Profile({ session, userPlan: propPlan = 'free' }) {
   const toast = useToast()
   const navigate = useNavigate()
+  const handleLogout = useLogout(session)
 
   const user = session?.user
   const userMetadata = user?.user_metadata || {}
@@ -103,11 +105,12 @@ export default function Profile({ session, userPlan: propPlan = 'free' }) {
       if (error) throw error
 
       if (user?.id) {
-        await supabase.from('profiles').upsert([{
+        const { error: profErr } = await supabase.from('profiles').upsert([{
           id: user.id,
           name: cleanName,
           email: user.email
         }], { onConflict: 'id' })
+        if (profErr) throw profErr
       }
       await supabase.auth.refreshSession().catch(() => {})
       toast.success('Profile updated successfully')
@@ -121,27 +124,14 @@ export default function Profile({ session, userPlan: propPlan = 'free' }) {
   const handlePasswordReset = async () => {
     if (!user?.email) return
     try {
-      const { error } = await supabase.auth.resetPasswordForEmail(user.email)
+      const { error } = await supabase.auth.resetPasswordForEmail(user.email, {
+        redirectTo: `${window.location.origin}/reset-password`
+      })
       if (error) throw error
       toast.success(`Password reset email sent to ${user.email}`)
     } catch (err) {
       toast.error(`Reset email failed: ${err.message}`)
     }
-  }
-
-  const handleLogout = async () => {
-    try {
-      const uid = user?.id
-      if (uid) {
-        localStorage.removeItem(`trade_profile_name_${uid}`)
-        localStorage.removeItem(`trade_bot_risk_defaults_${uid}`)
-      }
-      localStorage.removeItem('trade_profile_name')
-      localStorage.removeItem('favPairs')
-      localStorage.removeItem('tradeai_active_uid')
-    } catch {}
-    await supabase.auth.signOut()
-    navigate('/login')
   }
 
   const userInitial = displayName.charAt(0).toUpperCase() || 'T'

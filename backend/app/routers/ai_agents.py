@@ -23,11 +23,12 @@ class DeliberateRequest(BaseModel):
 @router.get("/status")
 async def get_agents_status():
     """
-    Returns the status, capabilities, and agent roster of the TradingAgents committee.
+    Returns the status, capabilities, and deterministic quantitative agent roster of the committee.
     """
     return {
         "status": "online",
-        "framework": "TauricResearch/TradingAgents",
+        "engine": "Quantitative Rules Committee",
+        "framework": "Rule-Based Multi-Analyst Committee",
         "version": "1.0.0",
         "agents": [
             {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { Bot as BotIcon, TrendingUp, DollarSign, Activity, AlertCircle, Brain, Crown } from 'lucide-react'
 import BotCard from '../components/BotCard'
@@ -6,20 +6,9 @@ import StrategyConfigModal from '../components/StrategyConfigModal'
 import MMCDashboard from '../components/MMCDashboard'
 import AIAgentsModal from '../components/AIAgentsModal'
 import api from '../api'
-import { useToast } from '../components/Toast'
-
-export const BUILTIN_STRATEGIES = [
-  { name: 'smart_money', title: 'Smart Money Mode', risk: 'Medium', description: 'Order blocks, fair value gaps & liquidity sweeps' },
-  { name: 'mmc_mirror', title: 'MMC Mirror', risk: 'Medium', description: '50% equilibrium continuation strategy, XAUUSD M5' },
-  { name: 'classic', title: 'Classic Mode', risk: 'Low', description: 'Trend-following EMA 20/50 cross with MACD confirmation' },
-  { name: 'full_confluence', title: 'Full Confluence', risk: 'Low', description: 'Multi-timeframe confirmation across H4/H1/M15' },
-  { name: 'scalp_pyramid', title: 'Scalp Pyramid', risk: 'High', description: 'Aggressive momentum pyramid scaling on micro timeframes' },
-  { name: 'scalp_fvg', title: 'Scalp (FVG)', risk: 'High', description: 'Rapid M1-M5 imbalance filling and mean reversion' },
-  { name: 'signal_strength_hedge', title: 'Signal Strength Hedge', risk: 'High', description: 'Dynamic directional delta hedging across correlated pairs' },
-  { name: 'nyao_scalper', title: 'Nyao Scalper (Trade Mgmt)', risk: 'Medium', description: 'Dynamic trailing stop, breakeven protection & partial take profit' },
-  { name: 'trading_agents', title: 'TradingAgents AI', risk: 'Adaptive', description: 'Multi-agent LLM consensus: Technical, Macro, Sentiment & Risk' },
-  { name: 'pipstep_reversal', title: 'PipStep Reversal EA', risk: 'Medium', description: 'BuyStop/SellStop straddle pair, step trailing SL & instant reversal on SL hit' }
-]
+import { useToast } from '../hooks/useToast'
+import { useVisibilityPolling } from '../hooks/useVisibilityPolling'
+import { BUILTIN_STRATEGIES } from '../constants/strategies'
 
 export default function Bot({ session, userPlan: propPlan = 'free' }) {
   const navigate = useNavigate()
@@ -34,9 +23,10 @@ export default function Bot({ session, userPlan: propPlan = 'free' }) {
   const [accountInfo, setAccountInfo] = useState(null)
   const [apiError, setApiError] = useState(null)
   const [winRate, setWinRate] = useState(null)
+  const [pendingBotId, setPendingBotId] = useState(null)
+  const [savingBot, setSavingBot] = useState(false)
   const [userPlan, setUserPlan] = useState((propPlan || 'free').toLowerCase())
   const toast = useToast()
-  const pollRef = useRef(null)
 
   useEffect(() => {
     setUserPlan((propPlan || 'free').toLowerCase())
@@ -49,57 +39,55 @@ export default function Bot({ session, userPlan: propPlan = 'free' }) {
     }
     const headers = { 'Authorization': `Bearer ${session.access_token}` }
 
-    // Check user subscription tier
     api.get('/api/payments/license', { headers })
       .then(d => {
         if (d && d.plan) setUserPlan(d.plan.toLowerCase())
       })
       .catch(() => setUserPlan('free'))
 
-    // Check backend health
     api.checkHealth().then(h => setBackendOnline(h.ok)).catch(() => setBackendOnline(false))
 
-    // Strategy list for cards: merges backend list (including custom admin additions)
     api.get('/api/strategies', { timeout: 5000 })
       .then(list => {
         if (Array.isArray(list) && list.length > 0) {
-          // Merge custom strategies with builtin ones
+          const liveByName = new Map(list.map(item => [item.name, item]))
+          const mergedBuiltins = BUILTIN_STRATEGIES.map(b => {
+            const live = liveByName.get(b.name)
+            return live ? { ...b, disabled: Boolean(live.disabled) } : b
+          })
           const existingNames = new Set(BUILTIN_STRATEGIES.map(s => s.name))
           const customs = list.filter(s => !existingNames.has(s.name))
-          setStrategies([...BUILTIN_STRATEGIES, ...customs])
+          setStrategies([...mergedBuiltins, ...customs])
         }
       })
       .catch(() => {})
 
-    // Fetch win rate from analytics
     api.get('/api/analytics/overview', { headers })
       .then(d => { if (d && d.win_rate !== undefined) setWinRate(Number(d.win_rate)) })
       .catch(() => {})
-
-    // Fetch bots & live terminal status
-    const fetchData = async () => {
-      try {
-        const [data, accData] = await Promise.all([
-          api.get('/api/bots', { headers }),
-          api.get('/api/markets/active-account', { headers }).catch(() => null),
-        ])
-        setActiveBots(Array.isArray(data) ? data : [])
-        if (accData !== null) {
-          setAccountInfo(accData?.connected && accData?.login ? accData : null)
-        }
-        setApiError(null)
-      } catch (e) {
-        setApiError(e.message)
-      } finally {
-        setLoading(false)
-      }
-    }
-    fetchData()
-
-    // Poll every 5s for active bots status & live MT5 Algo Trading state
-    pollRef.current = setInterval(fetchData, 5000)
-    return () => clearInterval(pollRef.current)
   }, [session])
+
+  const fetchData = useCallback(async () => {
+    if (!session?.access_token) return
+    const headers = { 'Authorization': `Bearer ${session.access_token}` }
+    try {
+      const [data, accData] = await Promise.all([
+        api.get('/api/bots', { headers }),
+        api.get('/api/markets/active-account', { headers }).catch(() => null),
+      ])
+      setActiveBots(Array.isArray(data) ? data : [])
+      if (accData !== null) {
+        setAccountInfo(accData?.connected && accData?.login ? accData : null)
+      }
+      setApiError(null)
+    } catch (e) {
+      setApiError(e.message)
+    } finally {
+      setLoading(false)
+    }
+  }, [session])
+
+  useVisibilityPolling(fetchData, 8000, Boolean(session?.access_token))
 
   const handleUpgrade = (tier = 'pro') => {
     navigate(`/pricing?plan=${tier}`)
@@ -107,25 +95,26 @@ export default function Bot({ session, userPlan: propPlan = 'free' }) {
 
   const handleStart = (strategy) => {
     if (backendOnline === false) {
-      toast.error('Backend API is offline. Run start.bat or cd backend && uvicorn main:app --port 8002')
+      toast.error(
+        import.meta.env.DEV
+          ? 'Backend API is offline. Run start.bat or cd backend && uvicorn main:app --port 8002'
+          : 'Trading engine is currently offline. Please wait for the backend to reconnect.'
+      )
       return
     }
 
-    // Elite lock rule: allow when userPlan === 'elite' (or owner)
     if (['trading_agents', 'signal_strength_hedge', 'ai_committee'].includes(strategy) && userPlan !== 'elite') {
       toast.info('This strategy is exclusive to the Elite Plan (Coming Soon). Opening plan details...')
       navigate('/pricing?plan=elite')
       return
     }
 
-    // Pro lock rule: PipStep Reversal EA requires Pro or Elite
     if (strategy === 'pipstep_reversal' && userPlan === 'free') {
       toast.warn('PipStep Reversal EA requires the PRO Plan. Redirecting to upgrade page...')
       navigate('/pricing?plan=pro')
       return
     }
 
-    // Free limit rule: only 1 bot can run
     const runningCount = activeBots.filter(b => b.status === 'running').length
     if (userPlan === 'free' && runningCount >= 1) {
       toast.warn('Free Plan allows 1 active bot at a time. Upgrade to Pro for multi-bot execution.')
@@ -139,7 +128,8 @@ export default function Bot({ session, userPlan: propPlan = 'free' }) {
   }
 
   const handleStop = async (botId) => {
-    if (!session?.access_token) return
+    if (!session?.access_token || pendingBotId === botId) return
+    setPendingBotId(botId)
     try {
       await api.post(`/api/bots/${botId}/stop`, {}, {
         headers: { 'Authorization': `Bearer ${session.access_token}` }
@@ -148,6 +138,8 @@ export default function Bot({ session, userPlan: propPlan = 'free' }) {
       toast.success('Bot stopped')
     } catch (e) {
       toast.error(`Failed to stop bot: ${e.message}`)
+    } finally {
+      setPendingBotId(null)
     }
   }
 
@@ -161,11 +153,12 @@ export default function Bot({ session, userPlan: propPlan = 'free' }) {
   }
 
   const handleSave = async (config) => {
-    if (!session?.access_token) return
+    if (!session?.access_token || savingBot) return
     if (!backendOnline) {
-      toast.error('Backend API is offline — cannot start bot. Start backend first.')
+      toast.error('Backend API is offline — cannot start bot right now.')
       return
     }
+    setSavingBot(true)
     try {
       const headers = {
         'Content-Type': 'application/json',
@@ -186,7 +179,6 @@ export default function Bot({ session, userPlan: propPlan = 'free' }) {
           max_trades: config.max_trades,
           max_daily_loss: config.max_daily_loss,
         }
-        // Only send config when the modal actually provides one - never wipe the stored dict
         if (config.config && typeof config.config === 'object') updPayload.config = config.config
         const updRes = await api.put(`/api/bots/${existing.id}`, updPayload, { headers })
         bot = updRes
@@ -217,6 +209,8 @@ export default function Bot({ session, userPlan: propPlan = 'free' }) {
       setModalInitialConfig(null)
     } catch (e) {
       toast.error(`Failed to start bot: ${e.message}`)
+    } finally {
+      setSavingBot(false)
     }
   }
 
@@ -400,6 +394,8 @@ export default function Bot({ session, userPlan: propPlan = 'free' }) {
               risk={s.risk}
               userPlan={userPlan}
               isRunning={Boolean(runningBot)}
+              disabled={Boolean(s.disabled)}
+              busy={Boolean(runningBot && pendingBotId === runningBot.id)}
               runtime={runningBot?.runtime}
               onStart={() => handleStart(stratName)}
               onStop={() => {
@@ -454,9 +450,23 @@ export default function Bot({ session, userPlan: propPlan = 'free' }) {
                   {bot.status === 'running' ? 'Running' : bot.status === 'stopped' ? 'Stopped' : bot.status}
                 </span>
                 {bot.status === 'running' && (
-                  <button onClick={() => handleStop(bot.id)}
-                    style={{ padding: '4px 12px', background: '#ff475722', border: 'none', borderRadius: 6, color: '#ff4757', fontSize: 12, cursor: 'pointer', fontWeight: 500 }}>
-                    Stop
+                  <button
+                    type="button"
+                    onClick={() => handleStop(bot.id)}
+                    disabled={pendingBotId === bot.id}
+                    style={{
+                      padding: '4px 12px',
+                      background: '#ff475722',
+                      border: 'none',
+                      borderRadius: 6,
+                      color: '#ff4757',
+                      fontSize: 12,
+                      cursor: pendingBotId === bot.id ? 'not-allowed' : 'pointer',
+                      opacity: pendingBotId === bot.id ? 0.6 : 1,
+                      fontWeight: 500
+                    }}
+                  >
+                    {pendingBotId === bot.id ? 'Stopping...' : 'Stop'}
                   </button>
                 )}
               </div>
@@ -468,9 +478,11 @@ export default function Bot({ session, userPlan: propPlan = 'free' }) {
       {showModal && selectedStrategy && (
         <StrategyConfigModal
           strategy={selectedStrategy}
+          session={session}
           initialConfig={modalInitialConfig}
+          saving={savingBot}
           onSave={handleSave}
-          onClose={() => setShowModal(false)}
+          onClose={() => !savingBot && setShowModal(false)}
         />
       )}
 

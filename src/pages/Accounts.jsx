@@ -1,10 +1,10 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import {
-  Plus, PlugZap, Unplug, Database, Trash2,
-  AlertCircle, ShieldCheck, CheckCircle2, X, RefreshCw
+  Plus, PlugZap, Unplug, Trash2, ShieldCheck, X, RefreshCw
 } from 'lucide-react'
 import api from '../api'
-import { useToast } from '../components/Toast'
+import { useToast } from '../hooks/useToast'
+import { useVisibilityPolling } from '../hooks/useVisibilityPolling'
 
 export default function Accounts({ session }) {
   const [accounts, setAccounts] = useState([])
@@ -12,6 +12,9 @@ export default function Accounts({ session }) {
   const [showAdd, setShowAdd] = useState(false)
   const [loading, setLoading] = useState(true)
   const [syncingId, setSyncingId] = useState(null)
+  const [togglingId, setTogglingId] = useState(null)
+  const [removingId, setRemovingId] = useState(null)
+  const [addingAccount, setAddingAccount] = useState(false)
   const [form, setForm] = useState({
     nickname: '',
     broker: 'Exness',
@@ -27,50 +30,39 @@ export default function Accounts({ session }) {
       setLoading(false)
       return
     }
-
     const headers = { 'Authorization': `Bearer ${session.access_token}` }
+    api.get('/api/accounts', { headers })
+      .then(d => setAccounts(Array.isArray(d) ? d : []))
+      .catch(() => setAccounts([]))
 
-    const loadAccounts = () => {
-      api.get('/api/accounts', { headers })
-        .then(d => {
-          if (Array.isArray(d) && d.length > 0) {
-            setAccounts(d)
-          } else {
-            setAccounts([])
-          }
-        })
-        .catch(() => setAccounts([]))
-
-      api.get('/api/markets/active-account', { headers })
-        .then(d => setMt5Info(d?.connected && d?.login ? d : null))
-        .catch(() => setMt5Info(null))
-        .finally(() => setLoading(false))
-    }
-
-    loadAccounts()
-
-    // Live polling every 5s so live MT5 balance, equity, and open trade P&L update in real time
-    const pollTimer = setInterval(() => {
-      api.get('/api/markets/active-account', { headers })
-        .then(d => {
-          if (d?.connected && d?.login) {
-            setMt5Info(d)
-            if (d.terminal_synced) {
-              setAccounts(prev => prev.map(a =>
-                a.status === 'connected' && String(a.login) === String(d.login)
-                  ? { ...a, balance: d.balance, equity: d.equity, profit: d.profit }
-                  : a
-              ))
-            }
-          } else {
-            setMt5Info(null)
-          }
-        })
-        .catch(() => {})
-    }, 5000)
-
-    return () => clearInterval(pollTimer)
+    api.get('/api/markets/active-account', { headers })
+      .then(d => setMt5Info(d?.connected && d?.login ? d : null))
+      .catch(() => setMt5Info(null))
+      .finally(() => setLoading(false))
   }, [session])
+
+  const pollActiveAccount = useCallback(() => {
+    if (!session?.access_token) return
+    const headers = { 'Authorization': `Bearer ${session.access_token}` }
+    api.get('/api/markets/active-account', { headers })
+      .then(d => {
+        if (d?.connected && d?.login) {
+          setMt5Info(d)
+          if (d.terminal_synced) {
+            setAccounts(prev => prev.map(a =>
+              a.status === 'connected' && String(a.login) === String(d.login)
+                ? { ...a, balance: d.balance, equity: d.equity, profit: d.profit }
+                : a
+            ))
+          }
+        } else {
+          setMt5Info(null)
+        }
+      })
+      .catch(() => {})
+  }, [session])
+
+  useVisibilityPolling(pollActiveAccount, 12000, Boolean(session?.access_token))
 
   const handleAdd = async () => {
     if (!form.nickname || !form.login || !form.server) {
@@ -78,6 +70,7 @@ export default function Accounts({ session }) {
       return
     }
 
+    setAddingAccount(true)
     try {
       const payload = {
         nickname: form.nickname,
@@ -88,7 +81,6 @@ export default function Accounts({ session }) {
         account_type: form.type || 'demo'
       }
 
-      // Save to backend database
       const saved = await api.post('/api/accounts', payload)
       let finalAcc = {
         ...saved,
@@ -99,14 +91,12 @@ export default function Accounts({ session }) {
         color: (saved.account_type || form.type) === 'live' ? '#3b5bf5' : '#f59e0b'
       }
 
-      // Automatically attempt connect
       try {
         const connRes = await api.post(`/api/accounts/${saved.id}/connect`)
         if (connRes?.success) {
           finalAcc.status = 'connected'
           finalAcc.balance = connRes.balance ?? finalAcc.balance
           finalAcc.equity = connRes.equity ?? finalAcc.equity
-          // Refresh active terminal info
           api.get('/api/markets/active-account').then(d => setMt5Info(d?.connected && d?.login ? d : null)).catch(() => {})
         }
       } catch (connErr) {
@@ -122,10 +112,13 @@ export default function Accounts({ session }) {
       toast.success('Broker account registered successfully')
     } catch (e) {
       toast.error(`Registration failed: ${e?.response?.data?.detail || e.message}`)
+    } finally {
+      setAddingAccount(false)
     }
   }
 
   const toggleConnect = async (id, currentStatus) => {
+    setTogglingId(id)
     try {
       const isConnecting = currentStatus !== 'connected'
       const endpoint = isConnecting ? `/api/accounts/${id}/connect` : `/api/accounts/${id}/disconnect`
@@ -136,15 +129,18 @@ export default function Accounts({ session }) {
         status: isConnecting ? 'connected' : 'disconnected',
         ...(res?.balance !== undefined ? { balance: res.balance, equity: res.equity } : {})
       } : (isConnecting ? { ...a, status: 'disconnected' } : a)))
-      
+
       api.get('/api/markets/active-account').then(d => setMt5Info(d?.connected && d?.login ? d : null)).catch(() => setMt5Info(null))
       toast.info(isConnecting ? 'Account connected' : 'Account disconnected')
     } catch (e) {
       toast.error(`Operation failed: ${e?.response?.data?.detail || e.message}`)
+    } finally {
+      setTogglingId(null)
     }
   }
 
   const removeAccount = async (id) => {
+    setRemovingId(id)
     try {
       await api.delete(`/api/accounts/${id}`)
       setAccounts(prev => prev.filter(a => a.id !== id))
@@ -152,6 +148,8 @@ export default function Accounts({ session }) {
       toast.success('Account removed')
     } catch (e) {
       toast.error(`Failed to remove account: ${e?.response?.data?.detail || e.message}`)
+    } finally {
+      setRemovingId(null)
     }
   }
 
@@ -205,10 +203,10 @@ export default function Accounts({ session }) {
       }}>
         <div>
           <h1 style={{ fontSize: '24px', fontWeight: '800', color: '#ffffff', letterSpacing: '-0.3px', margin: 0 }}>
-            Broker Accounts & Portfolios
+            Broker Accounts
           </h1>
           <p style={{ color: '#94a3b8', fontSize: '13px', marginTop: '4px' }}>
-            Manage MT4, MT5, and proprietary trading broker terminals
+            Manage and connect your MetaTrader 5 (MT5) broker accounts
           </p>
         </div>
 
@@ -374,7 +372,9 @@ export default function Accounts({ session }) {
                   {/* Actions */}
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <button
+                      type="button"
                       onClick={() => toggleConnect(a.id, a.status)}
+                      disabled={togglingId === a.id}
                       style={{
                         display: 'flex',
                         alignItems: 'center',
@@ -384,18 +384,20 @@ export default function Accounts({ session }) {
                         border: 'none',
                         fontSize: '12px',
                         fontWeight: '600',
-                        cursor: 'pointer',
+                        cursor: togglingId === a.id ? 'not-allowed' : 'pointer',
+                        opacity: togglingId === a.id ? 0.65 : 1,
                         background: a.status === 'connected' ? 'rgba(244, 63, 94, 0.12)' : 'rgba(16, 185, 129, 0.12)',
                         color: a.status === 'connected' ? '#f43f5e' : '#10b981',
                         transition: 'all 0.15s ease'
                       }}
                     >
                       {a.status === 'connected' ? <Unplug size={14} /> : <PlugZap size={14} />}
-                      <span>{a.status === 'connected' ? 'Disconnect' : 'Connect'}</span>
+                      <span>{togglingId === a.id ? 'Working...' : a.status === 'connected' ? 'Disconnect' : 'Connect'}</span>
                     </button>
 
                     {a.status === 'connected' && (
                       <button
+                        type="button"
                         onClick={() => syncAccount(a.id)}
                         disabled={syncingId === a.id}
                         style={{
@@ -416,14 +418,17 @@ export default function Accounts({ session }) {
                     )}
 
                     <button
+                      type="button"
                       onClick={() => removeAccount(a.id)}
+                      disabled={removingId === a.id}
                       style={{
                         padding: '8px',
                         borderRadius: '8px',
                         border: '1px solid #1c2233',
                         background: '#0c0e15',
                         color: '#64748b',
-                        cursor: 'pointer',
+                        cursor: removingId === a.id ? 'not-allowed' : 'pointer',
+                        opacity: removingId === a.id ? 0.6 : 1,
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center'
@@ -582,7 +587,9 @@ export default function Accounts({ session }) {
                   Cancel
                 </button>
                 <button
+                  type="button"
                   onClick={handleAdd}
+                  disabled={addingAccount}
                   style={{
                     flex: 1,
                     padding: '11px',
@@ -592,10 +599,11 @@ export default function Accounts({ session }) {
                     color: '#ffffff',
                     fontWeight: '600',
                     fontSize: '13px',
-                    cursor: 'pointer'
+                    cursor: addingAccount ? 'not-allowed' : 'pointer',
+                    opacity: addingAccount ? 0.7 : 1
                   }}
                 >
-                  Save & Connect
+                  {addingAccount ? 'Saving...' : 'Save & Connect'}
                 </button>
               </div>
             </div>

@@ -18,7 +18,7 @@ from app.services.trading_agents.committee import TradingAgentsCommittee
 
 class TradingAgentsStrategy(BaseStrategy):
     name: str = "trading_agents"
-    description: str = "Multi-Agent AI Committee simulating institutional trading desk debate (TauricResearch TradingAgents)"
+    description: str = "Rule-based multi-analyst quantitative committee (Technical, Macro, Sentiment, Bull/Bear & Risk scoring)"
     timeframe: str = "H1"
     min_bars_required: int = 30
 

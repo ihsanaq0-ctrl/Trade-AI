@@ -17,10 +17,15 @@ established structural opposite of the grid/martingale EA you shared):
   (your 1-2% rule), rather than left open indefinitely.
 """
 
+import asyncio
+import logging
+from datetime import datetime, timezone
 from typing import Optional
 from uuid import uuid4
 import pandas as pd
 from .base import BaseStrategy, Signal
+
+_logger = logging.getLogger(__name__)
 
 
 class ScalpPyramidBot(BaseStrategy):
@@ -231,26 +236,29 @@ async def run_scalp_pyramid_cycle(bot, df, open_positions, symbol, mt5_module, s
                 order_type=direction,
                 volume=lot,
             )
-            if order.get("success"):
-                # Columns match the LIVE trades schema; id is required (no default)
+            if order.get("success") and user_id:
                 record = {
                     "id": str(uuid4()),
-                    "user_id": user_id or "",
-                    "bot_id": bot_id or "",
+                    "user_id": user_id,
+                    "bot_id": bot_id or None,
                     "strategy": "scalp_pyramid",
                     "symbol": symbol,
                     "direction": direction.lower(),
                     "volume": lot,
                     "open_price": order.get("price", 0),
                     "status": "open",
+                    "opened_at": datetime.now(timezone.utc).isoformat(),
                     "reason": action.get("reason", ""),
                     "ticket": str(order.get("ticket")),
                 }
                 try:
-                    supabase.table("trades").insert(record).execute()
+                    await asyncio.to_thread(lambda r=record: supabase.table("trades").insert(r).execute())
                 except Exception as e:
-
-                    import logging; logging.getLogger(__name__).error(f'Database operation failed: {e}')
+                    _logger.error(f"Database operation failed: {e}")
+                results.append({"action": "open", "success": True, "ticket": order.get("ticket"),
+                                "price": order.get("price"), "lot": lot, "direction": direction,
+                                "reason": action.get("reason")})
+            elif order.get("success"):
                 results.append({"action": "open", "success": True, "ticket": order.get("ticket"),
                                 "price": order.get("price"), "lot": lot, "direction": direction,
                                 "reason": action.get("reason")})
@@ -262,17 +270,18 @@ async def run_scalp_pyramid_cycle(bot, df, open_positions, symbol, mt5_module, s
             result = await mt5_module.close_position("", action['ticket'])
             if result.get("success"):
                 try:
-                    # No 'ticket' column in the live schema — match on
-                    # bot_id + open status + symbol (best-effort bookkeeping;
-                    # MT5 itself is the source of truth for the close).
-                    supabase.table("trades").update({
-                        "status": "closed",
-                        "closed_at": pd.Timestamp.utcnow().isoformat(),
-                        "close_price": result.get("price"),
-                    }).eq("ticket", str(action['ticket'])).execute()
+                    tkt = str(action['ticket'])
+                    c_price = result.get("price")
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    await asyncio.to_thread(
+                        lambda: supabase.table("trades").update({
+                            "status": "closed",
+                            "closed_at": now_iso,
+                            "close_price": c_price,
+                        }).eq("ticket", tkt).execute()
+                    )
                 except Exception as e:
-
-                    import logging; logging.getLogger(__name__).error(f'Database operation failed: {e}')
+                    _logger.error(f"Database operation failed: {e}")
                 results.append({"action": "close", "success": True, "ticket": action['ticket'],
                                 "reason": action.get("reason")})
             else:
@@ -283,12 +292,15 @@ async def run_scalp_pyramid_cycle(bot, df, open_positions, symbol, mt5_module, s
             result = await mt5_module.modify_sl_tp("", action['ticket'], stop_loss=action['new_sl'])
             if result.get("success"):
                 try:
-                    supabase.table("trades").update({
-                        "stop_loss": action['new_sl'],
-                    }).eq("ticket", str(action['ticket'])).execute()
+                    tkt = str(action['ticket'])
+                    new_sl = action['new_sl']
+                    await asyncio.to_thread(
+                        lambda: supabase.table("trades").update({
+                            "stop_loss": new_sl,
+                        }).eq("ticket", tkt).execute()
+                    )
                 except Exception as e:
-
-                    import logging; logging.getLogger(__name__).error(f'Database operation failed: {e}')
+                    _logger.error(f"Database operation failed: {e}")
                 results.append({"action": "modify_sl", "success": True, "ticket": action['ticket'],
                                 "new_sl": action['new_sl'], "reason": action.get("reason")})
             else:

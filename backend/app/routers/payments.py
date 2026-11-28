@@ -1,13 +1,14 @@
 import asyncio
+import hmac
 import logging
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from app.database import supabase
 from app.middleware import get_current_user, require_admin, is_owner_or_admin
 from app.config import settings
-from app.services import gumroad_service
+from app.services import gumroad_service, platform_config
 from uuid import uuid4
-from datetime import datetime
+from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/payments", tags=["payments"])
@@ -78,12 +79,13 @@ async def gumroad_webhook(request: Request):
             request.query_params.get("secret")
             or request.headers.get("x-gumroad-secret")
             or payload.get("secret")
+            or ""
         )
-        if provided_secret != settings.gumroad_secret:
-            raise HTTPException(status_code=401, detail="Unauthorized: Invalid Gumroad webhook secret")
+        if not hmac.compare_digest(str(provided_secret), str(settings.gumroad_secret)):
+            raise HTTPException(status_code=401, detail="Unauthorized webhook request")
     else:
-        logger.warning("GUMROAD_SECRET is not configured; rejecting unauthenticated webhook in production")
-        raise HTTPException(status_code=503, detail="Webhook secret not configured on server")
+        logger.warning("GUMROAD_SECRET is not configured; rejecting unauthenticated webhook")
+        raise HTTPException(status_code=503, detail="Webhook endpoint is currently unavailable")
 
     event = payload.get("event") or ("sale" if payload.get("sale_id") else "")
     license_key = payload.get("license_key") or payload.get("subscription_id", "")
@@ -102,6 +104,7 @@ async def gumroad_webhook(request: Request):
     user_id = user_result.data[0]["id"]
 
     if event in ("sale", "charge.succeeded"):
+        now_iso = datetime.now(timezone.utc).isoformat()
         sub = {
             "id": str(uuid4()),
             "user_id": user_id,
@@ -109,9 +112,9 @@ async def gumroad_webhook(request: Request):
             "gumroad_product_id": product_id,
             "plan": "pro",
             "status": "active",
-            "current_period_start": datetime.utcnow().isoformat(),
-            "current_period_end": datetime.utcnow().isoformat(),
-            "created_at": datetime.utcnow().isoformat()
+            "current_period_start": now_iso,
+            "current_period_end": now_iso,
+            "created_at": now_iso,
         }
         await asyncio.to_thread(lambda: supabase.table("subscriptions").insert(sub).execute())
         await asyncio.to_thread(lambda: supabase.table("profiles").update({"plan": "pro"}).eq("id", user_id).execute())
@@ -132,13 +135,24 @@ async def gumroad_webhook(request: Request):
 
 @router.get("/license")
 async def check_license(user=Depends(get_current_user)):
+    cfg = await platform_config.get_platform_settings()
+    suspended = bool(user.get("is_suspended", False))
+    suspended_reason = user.get("suspended_reason", "")
+
     # Owner / Admin gets full Elite tier across every plan & strategy
     if is_owner_or_admin(user):
         return {
             "plan": "elite",
             "status": "active",
             "is_owner": True,
+            "role": user.get("db_role") or "admin",
+            "suspended": suspended,
+            "suspended_reason": suspended_reason,
             "license_key": "OWNER-FULL-ACCESS",
+            "plan_limits": cfg["plan_limits"],
+            "disabled_strategies": cfg["disabled_strategies"],
+            "kill_switch_active": cfg["kill_switch_active"],
+            "maintenance_mode": cfg["maintenance_mode"],
         }
 
     sub_res, prof_res = await asyncio.gather(
@@ -150,19 +164,31 @@ async def check_license(user=Depends(get_current_user)):
         ),
     )
 
+    plan_val = "free"
+    status_val = "none"
+    license_key = None
+
     if sub_res.data:
-        return {
-            "plan": (sub_res.data[0].get("plan") or "pro").lower(),
-            "status": "active",
-            "is_owner": False,
-            "license_key": sub_res.data[0].get("gumroad_license_key")
-        }
-
-    if prof_res.data and prof_res.data[0].get("plan"):
+        plan_val = (sub_res.data[0].get("plan") or "pro").lower()
+        status_val = "active"
+        license_key = sub_res.data[0].get("gumroad_license_key")
+    elif prof_res.data and prof_res.data[0].get("plan"):
         plan_val = prof_res.data[0]["plan"].lower()
-        return {"plan": plan_val, "status": "active" if plan_val != "free" else "none", "is_owner": False}
+        status_val = "active" if plan_val != "free" else "none"
 
-    return {"plan": "free", "status": "none", "is_owner": False}
+    return {
+        "plan": plan_val,
+        "status": status_val,
+        "is_owner": False,
+        "role": user.get("db_role") or "user",
+        "suspended": suspended,
+        "suspended_reason": suspended_reason,
+        "license_key": license_key,
+        "plan_limits": cfg["plan_limits"],
+        "disabled_strategies": cfg["disabled_strategies"],
+        "kill_switch_active": cfg["kill_switch_active"],
+        "maintenance_mode": cfg["maintenance_mode"],
+    }
 
 
 @router.post("/admin/issue-license")
@@ -182,6 +208,7 @@ async def admin_issue_license(data: AdminIssueLicenseRequest, user=Depends(requi
         target_uid = target_res.data[0]["id"]
 
     new_key = f"TAI-{target_plan.upper()}-{str(uuid4()).upper()[:18]}"
+    now_iso = datetime.now(timezone.utc).isoformat()
     sub = {
         "id": str(uuid4()),
         "user_id": target_uid,
@@ -189,9 +216,9 @@ async def admin_issue_license(data: AdminIssueLicenseRequest, user=Depends(requi
         "gumroad_product_id": "owner_issued",
         "plan": target_plan,
         "status": "active",
-        "current_period_start": datetime.utcnow().isoformat(),
-        "current_period_end": datetime.utcnow().isoformat(),
-        "created_at": datetime.utcnow().isoformat(),
+        "current_period_start": now_iso,
+        "current_period_end": now_iso,
+        "created_at": now_iso,
     }
     await asyncio.to_thread(lambda: supabase.table("subscriptions").insert(sub).execute())
     if target_plan in ("free", "pro", "elite"):
@@ -239,6 +266,7 @@ async def activate_license(data: LicenseActivateRequest, user=Depends(get_curren
     if purchase.get("refunded") or purchase.get("chargebacked") or purchase.get("subscription_ended_at"):
         raise HTTPException(status_code=400, detail="This license key has been refunded or cancelled")
 
+    now_iso = datetime.now(timezone.utc).isoformat()
     sub = {
         "id": str(uuid4()),
         "user_id": user["sub"],
@@ -246,9 +274,9 @@ async def activate_license(data: LicenseActivateRequest, user=Depends(get_curren
         "gumroad_product_id": settings.gumroad_product_id or purchase.get("product_id", ""),
         "plan": "pro",
         "status": "active",
-        "current_period_start": datetime.utcnow().isoformat(),
-        "current_period_end": datetime.utcnow().isoformat(),
-        "created_at": datetime.utcnow().isoformat(),
+        "current_period_start": now_iso,
+        "current_period_end": now_iso,
+        "created_at": now_iso,
     }
     await asyncio.to_thread(lambda: supabase.table("subscriptions").insert(sub).execute())
     await asyncio.to_thread(lambda: supabase.table("profiles").update({"plan": "pro"}).eq("id", user["sub"]).execute())

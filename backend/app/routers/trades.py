@@ -3,8 +3,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from app.database import supabase
 from app.middleware import get_current_user
 from app.schemas.trades import TradeCloseRequest, TradeModifySlRequest, TradePartialCloseRequest, TradeOpenRequest
-from app.services import metaapi_service as mt5
-from datetime import datetime
+from app.services import metaapi_service as mt5, platform_config
+from datetime import datetime, timezone
 from uuid import uuid4
 import logging
 
@@ -91,6 +91,23 @@ async def open_manual_trade(data: TradeOpenRequest, user=Depends(get_current_use
     if data.lot_size <= 0:
         raise HTTPException(status_code=400, detail="Lot size must be greater than 0")
 
+    cfg_platform = await platform_config.get_platform_settings()
+    if cfg_platform["kill_switch_active"]:
+        raise HTTPException(
+            status_code=503,
+            detail="Trading is temporarily halted (Emergency Kill Switch is active).",
+        )
+    if cfg_platform["maintenance_mode"]:
+        raise HTTPException(
+            status_code=503,
+            detail="Platform is currently in maintenance mode. New orders are temporarily paused.",
+        )
+    if float(data.lot_size) > cfg_platform["global_max_lot"]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Lot size {data.lot_size} exceeds maximum platform cap ({cfg_platform['global_max_lot']}).",
+        )
+
     order_type = data.type.upper()
     if order_type not in ["BUY", "SELL"]:
         raise HTTPException(status_code=400, detail="Trade type must be BUY or SELL")
@@ -106,7 +123,7 @@ async def open_manual_trade(data: TradeOpenRequest, user=Depends(get_current_use
     if not acc_res.data:
         raise HTTPException(
             status_code=400,
-            detail="No connected trading account found. Please connect your broker account in the Portfolio tab before trading."
+            detail="No connected trading account found. Please connect your broker account in the Broker Accounts tab before trading."
         )
 
     user_acc = acc_res.data[0]
@@ -134,7 +151,7 @@ async def open_manual_trade(data: TradeOpenRequest, user=Depends(get_current_use
         error_msg = result.get("error", "Order placement failed on MT5")
         raise HTTPException(status_code=400, detail=error_msg)
 
-    opened_at = datetime.utcnow().isoformat()
+    opened_at = datetime.now(timezone.utc).isoformat()
     ticket_val = str(result.get("ticket"))
     exec_price = float(result.get("price", 0))
 
@@ -246,7 +263,7 @@ async def sync_closed_trades_from_mt5(user=Depends(get_current_user)):
             await asyncio.to_thread(
                 lambda rid=row["id"], pr=profit: supabase.table("trades").update({
                     "status": "closed",
-                    "closed_at": datetime.utcnow().isoformat(),
+                    "closed_at": datetime.now(timezone.utc).isoformat(),
                     "profit": pr,
                 }).eq("id", rid).execute()
             )
@@ -289,7 +306,7 @@ async def close_trade(data: TradeCloseRequest, user=Depends(get_current_user)):
         await asyncio.to_thread(
             lambda: supabase.table("trades").update({
                 "status": "closed",
-                "closed_at": datetime.utcnow().isoformat(),
+                "closed_at": datetime.now(timezone.utc).isoformat(),
                 "close_price": result.get("price"),
                 "profit": realized_profit,
             }).eq("user_id", user["sub"]).eq("ticket", str(data.ticket)).execute()

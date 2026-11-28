@@ -128,7 +128,7 @@ class MirrorStrategy(BaseStrategy):
                  max_fired_cache: int = 500,
                  drop_forming_bar: bool = True,
                  **kwargs):
-        super().__init__(**kwargs)
+        super().__init__()
 
         self.swing_lookback = int(swing_lookback)
         self.min_leg_size_atr_mult = float(min_leg_size_atr_mult)

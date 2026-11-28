@@ -2,11 +2,12 @@ import asyncio
 import logging
 from fastapi import APIRouter, Query, Depends
 from app.services import metaapi_service as mt5
-from app.middleware import get_optional_user
+from app.middleware import get_current_user
 from app.database import supabase
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["health"])
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
 
 
 @router.get("/api/health")
@@ -20,35 +21,36 @@ def _get_market_prices_sync() -> list:
         "BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "LTCUSD", "BNBUSD", "DOGEUSD", "ADAUSD", "XAGUSD"
     ]
     result = []
-    mod = mt5._ensure_mt5()
-    for pair in symbols:
-        resolved = mt5._resolve_symbol(pair)
-        tick = mod.symbol_info_tick(resolved)
-        s_info = mod.symbol_info(resolved)
-        if tick:
-            digits = s_info.digits if s_info else (
-                3 if "JPY" in pair else (2 if any(c in pair for c in ["BTC", "ETH", "XAU", "XAG"]) else 5)
-            )
-            if s_info and s_info.point and s_info.point > 0:
-                pip_multiplier = 10 if digits in (3, 5) else 1
-                pip_size = s_info.point * pip_multiplier
-                spread = round((tick.ask - tick.bid) / pip_size, 1)
-            else:
-                pip_size = 0.01 if "JPY" in pair else (0.1 if "XAU" in pair else (1.0 if "BTC" in pair else 0.0001))
-                spread = round((tick.ask - tick.bid) / pip_size, 1)
+    with mt5._mt5_lock:
+        mod = mt5._ensure_mt5()
+        for pair in symbols:
+            resolved = mt5._resolve_symbol(pair)
+            tick = mod.symbol_info_tick(resolved)
+            s_info = mod.symbol_info(resolved)
+            if tick:
+                digits = s_info.digits if s_info else (
+                    3 if "JPY" in pair else (2 if any(c in pair for c in ["BTC", "ETH", "XAU", "XAG"]) else 5)
+                )
+                if s_info and s_info.point and s_info.point > 0:
+                    pip_multiplier = 10 if digits in (3, 5) else 1
+                    pip_size = s_info.point * pip_multiplier
+                    spread = round((tick.ask - tick.bid) / pip_size, 1)
+                else:
+                    pip_size = 0.01 if "JPY" in pair else (0.1 if "XAU" in pair else (1.0 if "BTC" in pair else 0.0001))
+                    spread = round((tick.ask - tick.bid) / pip_size, 1)
 
-            result.append({
-                "symbol": pair,
-                "bid": round(tick.bid, digits),
-                "ask": round(tick.ask, digits),
-                "spread": max(0.0, spread),
-                "time": tick.time,
-            })
+                result.append({
+                    "symbol": pair,
+                    "bid": round(tick.bid, digits),
+                    "ask": round(tick.ask, digits),
+                    "spread": max(0.0, spread),
+                    "time": tick.time,
+                })
     return result
 
 
 @router.get("/api/markets/prices")
-async def get_market_prices():
+async def get_market_prices(user=Depends(get_current_user)):
     """Fetch real-time prices from MT5 without blocking the event loop."""
     try:
         prices = await asyncio.to_thread(_get_market_prices_sync)
@@ -63,11 +65,12 @@ async def get_candles(
     symbol: str = Query("EURUSD"),
     timeframe: str = Query("H1"),
     count: int = Query(100, le=500),
+    user=Depends(get_current_user),
 ):
     """Fetch OHLCV candle data from MT5 for the chart."""
     try:
         clean_symbol = symbol.replace("/", "").replace(" ", "").strip().upper()
-        candles = await asyncio.to_thread(mt5.get_candles_sync, clean_symbol, timeframe, count) if hasattr(mt5, "get_candles_sync") else await mt5.get_candles(clean_symbol, timeframe, count)
+        candles = await mt5.get_candles(clean_symbol, timeframe, count)
         return {"symbol": clean_symbol, "timeframe": timeframe, "candles": candles}
     except Exception as e:
         return {"error": str(e), "candles": []}
@@ -82,12 +85,12 @@ async def _bg_update_balance(account_id: str, bal: float, eq: float, profit: flo
                 "profit": profit,
             }).eq("id", account_id).execute()
         )
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"Background balance sync warning: {e}")
 
 
 @router.get("/api/markets/active-account")
-async def get_active_account(user=Depends(get_optional_user)):
+async def get_active_account(user=Depends(get_current_user)):
     """
     Get the currently connected broker account for the AUTHENTICATED user.
     Strictly scoped by user["sub"] and verifies terminal login ownership.
@@ -125,7 +128,9 @@ async def get_active_account(user=Depends(get_optional_user)):
             prev_bal = float(user_acc.get("balance") or 0.0)
             prev_eq = float(user_acc.get("equity") or 0.0)
             if abs(bal - prev_bal) >= 0.01 or abs(eq - prev_eq) >= 0.01:
-                asyncio.create_task(_bg_update_balance(user_acc["id"], bal, eq, profit))
+                task = asyncio.create_task(_bg_update_balance(user_acc["id"], bal, eq, profit))
+                _BACKGROUND_TASKS.add(task)
+                task.add_done_callback(_BACKGROUND_TASKS.discard)
 
             return {
                 **terminal_info,

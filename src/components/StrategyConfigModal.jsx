@@ -75,7 +75,7 @@ function getAutoPipInfo(sym) {
   return { size: 0.0001, decimals: 5, isStandardForex: true }
 }
 
-export default function StrategyConfigModal({ strategy, onClose, onSave, initialConfig }) {
+export default function StrategyConfigModal({ strategy, session, onClose, onSave, initialConfig, saving = false }) {
   const config = strategyDefaults[strategy] || FALLBACK
   const init = initialConfig || {}
   const initCfg = init.config || {}
@@ -87,10 +87,16 @@ export default function StrategyConfigModal({ strategy, onClose, onSave, initial
   const hadBadForexOverride = initAuto.isStandardForex && savedPipPrice >= 0.005
   const effectiveInitPipPrice = hadBadForexOverride ? 0 : savedPipPrice
 
+  let userDefaults = {}
+  try {
+    const uid = session?.user?.id || 'guest'
+    userDefaults = JSON.parse(localStorage.getItem(`trade_bot_risk_defaults_${uid}`) || '{}')
+  } catch {}
+
   const [pair, setPair] = useState(initPair)
   const [timeframe, setTimeframe] = useState(init.timeframe || config.defaultTimeframe)
-  const [lotSize, setLotSize] = useState(init.lot_size ?? init.lotSize ?? initCfg.lots ?? 0.01)
-  const [maxTrades, setMaxTrades] = useState(init.max_trades ?? init.maxTrades ?? 1)
+  const [lotSize, setLotSize] = useState(init.lot_size ?? init.lotSize ?? initCfg.lots ?? userDefaults.lotSize ?? 0.01)
+  const [maxTrades, setMaxTrades] = useState(init.max_trades ?? init.maxTrades ?? userDefaults.maxPositions ?? 1)
   const [maxDailyLoss, setMaxDailyLoss] = useState(init.max_daily_loss ?? init.maxDailyLoss ?? 100)
 
   // PipStep_Reversal_EA.mq5 inputs
@@ -340,13 +346,19 @@ export default function StrategyConfigModal({ strategy, onClose, onSave, initial
         </p>
 
         <div style={{ display: 'flex', gap: 12, justifyContent: 'flex-end' }}>
-          <button onClick={onClose}
-            style={{ padding: '10px 20px', background: '#1e2d3d', border: 'none', borderRadius: 8, color: '#8b949e', cursor: 'pointer', fontSize: 14 }}>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={onClose}
+            style={{ padding: '10px 20px', background: '#1e2d3d', border: 'none', borderRadius: 8, color: '#8b949e', cursor: saving ? 'not-allowed' : 'pointer', fontSize: 14 }}>
             Cancel
           </button>
-          <button onClick={handleSave}
-            style={{ padding: '10px 24px', background: '#00d4ff', border: 'none', borderRadius: 8, color: '#0a0e17', cursor: 'pointer', fontSize: 14, fontWeight: 600 }}>
-            Save &amp; Start Bot
+          <button
+            type="button"
+            disabled={saving}
+            onClick={handleSave}
+            style={{ padding: '10px 24px', background: '#00d4ff', border: 'none', borderRadius: 8, color: '#0a0e17', cursor: saving ? 'not-allowed' : 'pointer', opacity: saving ? 0.7 : 1, fontSize: 14, fontWeight: 600 }}>
+            {saving ? 'Starting Bot...' : 'Save & Start Bot'}
           </button>
         </div>
       </div>

@@ -1,6 +1,5 @@
-import { createContext, useContext, useState, useCallback } from 'react'
-
-const ToastContext = createContext(null)
+import { useState, useCallback, useMemo } from 'react'
+import { ToastContext } from '../hooks/useToast'
 
 export function ToastProvider({ children }) {
   const [toasts, setToasts] = useState([])
@@ -20,8 +19,13 @@ export function ToastProvider({ children }) {
   const success = useCallback((msg) => addToast(msg, 'success'), [addToast])
   const info = useCallback((msg) => addToast(msg, 'info', 4000), [addToast])
 
+  const contextValue = useMemo(
+    () => ({ addToast, error, warn, success, info }),
+    [addToast, error, warn, success, info]
+  )
+
   return (
-    <ToastContext.Provider value={{ toasts, addToast, error, warn, success, info }}>
+    <ToastContext.Provider value={contextValue}>
       {children}
       <div style={{
         position: 'fixed', bottom: 20, right: 20, zIndex: 9999,
@@ -51,10 +55,4 @@ export function ToastProvider({ children }) {
       </div>
     </ToastContext.Provider>
   )
-}
-
-export function useToast() {
-  const ctx = useContext(ToastContext)
-  if (!ctx) throw new Error('useToast must be inside ToastProvider')
-  return ctx
 }

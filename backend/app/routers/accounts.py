@@ -6,7 +6,7 @@ from app.middleware import get_current_user
 from app.schemas.accounts import AccountCreate, ConnectResponse
 from app.services.crypto_utils import encrypt_secret, decrypt_secret
 from uuid import uuid4
-from datetime import datetime
+from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/accounts", tags=["accounts"])
@@ -46,9 +46,9 @@ async def create_account(data: AccountCreate, user=Depends(get_current_user)):
         "balance": 0,
         "equity": 0,
         "profit": 0,
-        "created_at": datetime.utcnow().isoformat()
+        "created_at": datetime.now(timezone.utc).isoformat()
     }
-    while True:
+    for _ in range(5):
         try:
             result = await asyncio.to_thread(
                 lambda: supabase.table("accounts").insert(account).execute()
@@ -66,6 +66,7 @@ async def create_account(data: AccountCreate, user=Depends(get_current_user)):
                     account.pop(col, None)
                 continue
             raise HTTPException(status_code=500, detail=reason)
+    raise HTTPException(status_code=500, detail="Unable to persist account due to incompatible schema")
 
 
 @router.get("/{account_id}")
@@ -127,12 +128,8 @@ async def connect_account(account_id: str, user=Depends(get_current_user)):
     # 2. Switch terminal login when password & server are available (also verifies password!)
     if target_login.isdigit() and target_password and target_server:
         if terminal_login != target_login or other_owner_res.data:
-            def _try_mt5_login():
-                mod = mt5._ensure_mt5()
-                return mod.login(int(target_login), password=target_password, server=target_server)
-
             try:
-                switched = await asyncio.to_thread(_try_mt5_login)
+                switched = await mt5.login_terminal(int(target_login), target_password, target_server)
                 if switched:
                     info = await mt5.get_account_info(account_id)
                     terminal_login = str(info.get("login", "")).strip() if info else ""
@@ -177,7 +174,7 @@ async def connect_account(account_id: str, user=Depends(get_current_user)):
             "balance": balance,
             "equity": equity,
             "profit": profit,
-            "connected_at": datetime.utcnow().isoformat()
+            "connected_at": datetime.now(timezone.utc).isoformat()
         }).eq("id", account_id).execute()
     )
 

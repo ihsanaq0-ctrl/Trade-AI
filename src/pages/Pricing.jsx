@@ -5,7 +5,7 @@ import {
   ShieldCheck, Zap, Crown, Lock, RefreshCw, Copy
 } from 'lucide-react'
 import api from '../api'
-import { useToast } from '../components/Toast'
+import { useToast } from '../hooks/useToast'
 
 export default function Pricing({ session, userPlan = 'free', isOwner = false, onPlanUpdated }) {
   const navigate = useNavigate()
@@ -364,7 +364,7 @@ export default function Pricing({ session, userPlan = 'free', isOwner = false, o
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', fontSize: '13px', color: '#cbd5e1', flex: 1 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               {hasEliteAccess ? <CheckCircle2 size={15} color="#f59e0b" /> : <Lock size={14} color="#f59e0b" />}
-              <span>TradingAgents 6-Agent LLM Consensus</span>
+              <span>TradingAgents 6-Module Quant Committee</span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
               {hasEliteAccess ? <CheckCircle2 size={15} color="#f59e0b" /> : <Lock size={14} color="#f59e0b" />}

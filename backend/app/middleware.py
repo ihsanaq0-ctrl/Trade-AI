@@ -10,6 +10,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import jwt, jwk, ExpiredSignatureError
 
 from app.config import settings
+from app.services.platform_config import get_user_access_state
 
 logger = logging.getLogger(__name__)
 security = HTTPBearer(auto_error=False)
@@ -102,6 +103,22 @@ def _verify_supabase_api_sync(token: str) -> dict | None:
     return None
 
 
+async def _enforce_user_access_and_role(request: Request, payload: dict) -> dict:
+    """Attach DB RBAC role & enforce active-account checks across all authenticated routes."""
+    access = await get_user_access_state(payload.get("sub", ""))
+    enriched = {
+        **payload,
+        "db_role": access["role"],
+        "is_suspended": access["is_suspended"],
+        "suspended_reason": access["suspended_reason"],
+    }
+    if access["is_suspended"] and request.url.path != "/api/payments/license":
+        reason = access.get("suspended_reason") or "Account suspended by platform administrator."
+        raise HTTPException(status_code=403, detail=f"Account suspended: {reason}")
+    request.state.user = enriched
+    return enriched
+
+
 async def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(security)
@@ -122,8 +139,7 @@ async def get_current_user(
         cached_payload, cached_at = cached
         exp = cached_payload.get("exp")
         if (now - cached_at < _TOKEN_TTL_SEC) and (not exp or exp > now):
-            request.state.user = cached_payload
-            return cached_payload
+            return await _enforce_user_access_and_role(request, cached_payload)
         else:
             _TOKEN_CACHE.pop(token_hash, None)
 
@@ -182,31 +198,37 @@ async def get_current_user(
         _TOKEN_CACHE.clear()
     _TOKEN_CACHE[token_hash] = (payload, now)
 
-    request.state.user = payload
-    return payload
+    return await _enforce_user_access_and_role(request, payload)
+
+
+def get_client_ip(request: Request) -> str:
+    """Extract originating client IP safely for audit logs and rate limits."""
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    return forwarded or (request.client.host if request.client else "unknown")
 
 
 def is_owner_or_admin(user: dict | None) -> bool:
-    """Return True if the authenticated user is an app admin/owner."""
-    if not user:
+    """Return True if the active, non-suspended authenticated user is an admin/owner."""
+    if not user or user.get("is_suspended"):
         return False
     app_meta = user.get("app_metadata") or {}
-    user_role = app_meta.get("role")
+    user_role = str(app_meta.get("role") or "").lower()
+    db_role = str(user.get("db_role") or "").lower()
     email = (user.get("email") or "").lower().strip()
     admin_emails = [
         e.strip().lower() for e in settings.admin_emails.split(",") if e.strip()
     ] if settings.admin_emails else []
     return (
-        user_role in ("admin", "service_role")
+        user_role in ("admin", "service_role", "superadmin")
+        or db_role in ("admin", "superadmin")
         or (bool(email) and email in admin_emails)
     )
 
 
 async def require_admin(user: dict = Depends(get_current_user)) -> dict:
     """
-    Fail-closed Admin check. Requires explicit 'admin'/'service_role' claim
-    or user email listed in ADMIN_EMAILS env config. Never allows regular
-    authenticated users to execute admin endpoints when ADMIN_EMAILS is unset.
+    Fail-closed Admin check. Requires explicit 'admin'/'superadmin'/'service_role' claim,
+    DB profiles.role, or email listed in ADMIN_EMAILS env config.
     """
     if not is_owner_or_admin(user):
         raise HTTPException(
@@ -228,3 +250,62 @@ async def get_optional_user(
         return await get_current_user(request, credentials)
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------------------
+# In-memory sliding-window Rate Limiter Middleware (protects API & webhook)
+# ---------------------------------------------------------------------------
+_RATE_BUCKETS: dict[str, list[float]] = {}
+_LAST_CLEANUP_TS = 0.0
+
+
+def _client_key(request: Request, group: str) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    ip = forwarded or (request.client.host if request.client else "unknown")
+    return f"{ip}:{group}"
+
+
+async def rate_limit_middleware(request: Request, call_next):
+    """Apply per-IP sliding-window throttling to prevent polling storms and brute-force abuse."""
+    global _LAST_CLEANUP_TS
+    path = request.url.path
+
+    if request.method == "OPTIONS" or path == "/api/health":
+        return await call_next(request)
+
+    now = time.monotonic()
+    if now - _LAST_CLEANUP_TS > 120.0:
+        cutoff = now - 60.0
+        for k in list(_RATE_BUCKETS.keys()):
+            _RATE_BUCKETS[k] = [ts for ts in _RATE_BUCKETS[k] if ts > cutoff]
+            if not _RATE_BUCKETS[k]:
+                _RATE_BUCKETS.pop(k, None)
+        _LAST_CLEANUP_TS = now
+
+    is_strict = path.startswith((
+        "/api/payments/activate-license",
+        "/api/payments/webhook-gumroad",
+        "/api/payments/admin/",
+        "/api/admin/",
+        "/api/trades/open",
+        "/api/accounts/",
+    )) and request.method in ("POST", "PUT", "DELETE")
+
+    group = "strict" if is_strict else "default"
+    limit = settings.rate_limit_strict_rpm if is_strict else settings.rate_limit_rpm
+    key = _client_key(request, group)
+
+    window_start = now - 60.0
+    hits = [ts for ts in _RATE_BUCKETS.get(key, ()) if ts > window_start]
+    if len(hits) >= limit:
+        retry_after = max(1, int(60 - (now - hits[0])))
+        from fastapi.responses import JSONResponse
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Rate limit exceeded. Please slow down and retry shortly."},
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    hits.append(now)
+    _RATE_BUCKETS[key] = hits
+    return await call_next(request)

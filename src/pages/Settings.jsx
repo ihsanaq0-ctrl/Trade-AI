@@ -1,10 +1,6 @@
 import { useState, useEffect } from 'react'
-import {
-  User, Shield, Key, CreditCard, Bell,
-  AlertTriangle, CheckCircle2, Copy, Radio,
-  Sparkles, Save, Database
-} from 'lucide-react'
-import { useToast } from '../components/Toast'
+import { User, Shield, CreditCard, CheckCircle2, Database } from 'lucide-react'
+import { useToast } from '../hooks/useToast'
 import { supabase } from '../supabase'
 
 export default function Settings({ session }) {
@@ -42,43 +38,46 @@ export default function Settings({ session }) {
     }
   })
 
-  const [marketApiKey, setMarketApiKey] = useState(() => {
-    return localStorage.getItem('finance_market_api_key') || ''
-  })
-  const [marketProvider, setMarketProvider] = useState(() => {
-    return localStorage.getItem('finance_market_provider') || 'binance_public'
-  })
+  const [savingProfile, setSavingProfile] = useState(false)
 
   const handleSaveProfile = async () => {
+    setSavingProfile(true)
     try {
       localStorage.setItem(`trade_profile_name_${uid}`, profile.name)
       if (session?.user) {
-        await supabase.auth.updateUser({
+        const { error: authErr } = await supabase.auth.updateUser({
           data: { full_name: profile.name }
         })
-        await supabase.from('profiles').upsert([{
+        if (authErr) throw authErr
+
+        const { error: profErr } = await supabase.from('profiles').upsert([{
           id: session.user.id,
           name: profile.name,
           email: session.user.email
         }], { onConflict: 'id' })
+        if (profErr) throw profErr
+
         await supabase.auth.refreshSession().catch(() => {})
       }
       toast.success('Profile preferences updated')
-    } catch {
-      localStorage.setItem(`trade_profile_name_${uid}`, profile.name)
-      toast.success('Profile preferences saved')
+    } catch (err) {
+      toast.error(`Failed to update profile: ${err?.message || 'Unknown error'}`)
+    } finally {
+      setSavingProfile(false)
     }
   }
 
   const handleSaveDefaults = () => {
-    localStorage.setItem(`trade_bot_risk_defaults_${uid}`, JSON.stringify(defaults))
+    const clean = {
+      riskPercent: Math.max(0.1, Number(defaults.riskPercent) || 2),
+      lotSize: Math.max(0.01, Number(defaults.lotSize) || 0.01),
+      maxPositions: Math.max(1, parseInt(defaults.maxPositions, 10) || 3),
+      tpPips: Math.max(1, Number(defaults.tpPips) || 50),
+      slPips: Math.max(1, Number(defaults.slPips) || 25),
+    }
+    setDefaults(clean)
+    localStorage.setItem(`trade_bot_risk_defaults_${uid}`, JSON.stringify(clean))
     toast.success('Default bot risk parameters saved')
-  }
-
-  const handleSaveApiKeys = () => {
-    localStorage.setItem('finance_market_api_key', marketApiKey)
-    localStorage.setItem('finance_market_provider', marketProvider)
-    toast.success('Market Data API settings updated')
   }
 
   const inputStyle = {
@@ -113,19 +112,18 @@ export default function Settings({ session }) {
       margin: '0 auto',
       width: '100%'
     }}>
-      {/* Header */}
       <div>
         <h1 style={{ fontSize: '24px', fontWeight: '800', color: '#ffffff', letterSpacing: '-0.3px', margin: 0 }}>
           Platform Settings
         </h1>
         <p style={{ color: '#94a3b8', fontSize: '13px', marginTop: '4px' }}>
-          Configure your profile, trading bots, risk limits, and real-time market API feeds
+          Configure your profile, default bot risk safeguards, and view live data feeds
         </p>
       </div>
 
-      {/* 1. Market Data & API Keys Configuration */}
+      {/* 1. Market Data Feed Sources */}
       <div style={cardStyle}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '20px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '16px' }}>
           <div style={{
             width: '34px',
             height: '34px',
@@ -139,42 +137,11 @@ export default function Settings({ session }) {
           </div>
           <div>
             <h2 style={{ fontSize: '16px', fontWeight: '700', color: '#ffffff', margin: 0 }}>
-              Live Market Data & API Providers
+              Active Market Data Feeds
             </h2>
             <div style={{ fontSize: '12px', color: '#94a3b8' }}>
-              Connect real-time pricing feeds for top pairs, forex, commodities, and crypto
+              Quotes stream directly from your connected MT5 terminal with Binance 24h crypto/PAXG metrics
             </div>
-          </div>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '16px', marginBottom: '16px' }}>
-          <div>
-            <label style={{ fontSize: '12px', color: '#94a3b8', fontWeight: '500', marginBottom: '6px', display: 'block' }}>
-              Data Provider
-            </label>
-            <select
-              style={inputStyle}
-              value={marketProvider}
-              onChange={e => setMarketProvider(e.target.value)}
-            >
-              <option value="binance_public">Real-Time Public Feed (Binance + MT5 Active)</option>
-              <option value="alphavantage">Alpha Vantage (Forex, Equities, Crypto)</option>
-              <option value="finnhub">Finnhub Stock & Forex API</option>
-              <option value="twelvedata">TwelveData Real-Time API</option>
-            </select>
-          </div>
-
-          <div>
-            <label style={{ fontSize: '12px', color: '#94a3b8', fontWeight: '500', marginBottom: '6px', display: 'block' }}>
-              API Key (Optional / User Provided)
-            </label>
-            <input
-              style={inputStyle}
-              type="password"
-              placeholder={marketProvider === 'binance_public' ? 'No key required (Live Public Active)' : 'Enter your provider API Key'}
-              value={marketApiKey}
-              onChange={e => setMarketApiKey(e.target.value)}
-            />
           </div>
         </div>
 
@@ -182,36 +149,16 @@ export default function Settings({ session }) {
           background: 'rgba(16, 185, 129, 0.08)',
           border: '1px solid rgba(16, 185, 129, 0.25)',
           borderRadius: '10px',
-          padding: '10px 14px',
+          padding: '12px 14px',
           display: 'flex',
           alignItems: 'center',
-          gap: '8px',
-          marginBottom: '16px'
+          gap: '10px'
         }}>
-          <CheckCircle2 size={16} color="#10b981" />
-          <span style={{ fontSize: '12px', color: '#6ee7b7' }}>
-            Real-time top pair market feeds (Bitcoin, Gold, S&P 500, NASDAQ, Solana) are currently active and live.
+          <CheckCircle2 size={16} color="#10b981" style={{ flexShrink: 0 }} />
+          <span style={{ fontSize: '12.5px', color: '#6ee7b7', lineHeight: 1.5 }}>
+            No external API keys required. Live FX, metals, and crypto quotes use your synced MetaTrader 5 broker bridge paired with Binance public 24h market statistics.
           </span>
         </div>
-
-        <button
-          onClick={handleSaveApiKeys}
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '8px',
-            background: '#3b5bf5',
-            color: '#ffffff',
-            border: 'none',
-            borderRadius: '8px',
-            padding: '10px 18px',
-            fontSize: '13px',
-            fontWeight: '600',
-            cursor: 'pointer'
-          }}
-        >
-          <Save size={15} /> Save API Settings
-        </button>
       </div>
 
       {/* 2. Profile Information */}
@@ -262,7 +209,9 @@ export default function Settings({ session }) {
         </div>
 
         <button
+          type="button"
           onClick={handleSaveProfile}
+          disabled={savingProfile}
           style={{
             background: '#1e2538',
             color: '#ffffff',
@@ -271,10 +220,11 @@ export default function Settings({ session }) {
             padding: '9px 18px',
             fontSize: '13px',
             fontWeight: '600',
-            cursor: 'pointer'
+            cursor: savingProfile ? 'not-allowed' : 'pointer',
+            opacity: savingProfile ? 0.7 : 1
           }}
         >
-          Save Changes
+          {savingProfile ? 'Saving...' : 'Save Changes'}
         </button>
       </div>
 
@@ -297,15 +247,15 @@ export default function Settings({ session }) {
               Default Bot Risk Configuration
             </h2>
             <div style={{ fontSize: '12px', color: '#94a3b8' }}>
-              Global safeguards applied to automated execution strategies
+              Global defaults pre-filled for new bots and dashboard safeguard meters
             </div>
           </div>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '16px', marginBottom: '16px' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '16px', marginBottom: '16px' }}>
           <div>
             <label style={{ fontSize: '12px', color: '#94a3b8', fontWeight: '500', marginBottom: '6px', display: 'block' }}>
-              Risk Per Trade (%)
+              Max Daily Loss (%)
             </label>
             <input
               style={inputStyle}
@@ -349,9 +299,21 @@ export default function Settings({ session }) {
               onChange={e => setDefaults({ ...defaults, tpPips: e.target.value })}
             />
           </div>
+          <div>
+            <label style={{ fontSize: '12px', color: '#94a3b8', fontWeight: '500', marginBottom: '6px', display: 'block' }}>
+              Default Stop Loss (pips)
+            </label>
+            <input
+              style={inputStyle}
+              type="number"
+              value={defaults.slPips}
+              onChange={e => setDefaults({ ...defaults, slPips: e.target.value })}
+            />
+          </div>
         </div>
 
         <button
+          type="button"
           onClick={handleSaveDefaults}
           style={{
             background: '#1e2538',
@@ -368,7 +330,7 @@ export default function Settings({ session }) {
         </button>
       </div>
 
-      {/* 4. Plan & Engine Status */}
+      {/* 4. Engine & Runtime Bridge */}
       <div style={cardStyle}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '20px' }}>
           <div style={{
@@ -384,10 +346,10 @@ export default function Settings({ session }) {
           </div>
           <div>
             <h2 style={{ fontSize: '16px', fontWeight: '700', color: '#ffffff', margin: 0 }}>
-              Engine & License Status
+              Engine &amp; License Status
             </h2>
             <div style={{ fontSize: '12px', color: '#94a3b8' }}>
-              MetaTrader 5 quantitative automation license & runtime bridge
+              MetaTrader 5 quantitative automation license &amp; runtime bridge
             </div>
           </div>
         </div>
@@ -422,27 +384,26 @@ export default function Settings({ session }) {
             </div>
           </div>
 
-          <div style={{ display: 'flex', gap: '8px' }}>
-            <button
-              onClick={() => {
-                const id = session?.user?.id || 'MT5-CORE-LOCAL-INSTANCE'
-                navigator.clipboard?.writeText(id)
-                toast.success('Engine ID copied to clipboard')
-              }}
-              style={{
-                background: 'rgba(59, 91, 245, 0.15)',
-                border: '1px solid rgba(59, 91, 245, 0.3)',
-                color: '#818cf8',
-                borderRadius: '8px',
-                padding: '8px 14px',
-                fontSize: '12px',
-                fontWeight: '600',
-                cursor: 'pointer'
-              }}
-            >
-              Copy Node ID
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const id = session?.user?.id || 'MT5-CORE-LOCAL-INSTANCE'
+              navigator.clipboard?.writeText(id)
+              toast.success('Engine ID copied to clipboard')
+            }}
+            style={{
+              background: 'rgba(59, 91, 245, 0.15)',
+              border: '1px solid rgba(59, 91, 245, 0.3)',
+              color: '#818cf8',
+              borderRadius: '8px',
+              padding: '8px 14px',
+              fontSize: '12px',
+              fontWeight: '600',
+              cursor: 'pointer'
+            }}
+          >
+            Copy Node ID
+          </button>
         </div>
       </div>
     </div>

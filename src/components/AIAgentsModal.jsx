@@ -1,10 +1,10 @@
 import React, { useState } from 'react'
 import {
-  Brain, Shield, TrendingUp, AlertTriangle, Scale,
-  CheckCircle, ArrowUpRight, ArrowDownRight, RefreshCw, X, Play, Zap
+  Brain, Shield, TrendingUp, Scale,
+  ArrowUpRight, ArrowDownRight, RefreshCw, X, Zap
 } from 'lucide-react'
 import api from '../api'
-import { useToast } from './Toast'
+import { useToast } from '../hooks/useToast'
 
 export default function AIAgentsModal({ isOpen, onClose, onDeployBot }) {
   const [symbol, setSymbol] = useState('XAUUSD')
@@ -91,11 +91,11 @@ export default function AIAgentsModal({ isOpen, onClose, onDeployBot }) {
               <h2 style={{ fontSize: '18px', fontWeight: '800', color: '#f8fafc', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
                 TradingAgents Multi-Agent Committee
                 <span style={{ fontSize: '11px', background: '#38bdf822', color: '#38bdf8', padding: '2px 8px', borderRadius: '6px', fontWeight: '600' }}>
-                  TauricResearch v1.0
+                  Quant Committee v1.0
                 </span>
               </h2>
               <p style={{ fontSize: '12px', color: '#64748b', margin: '2px 0 0 0' }}>
-                Institutional debate: Technicals, Macro Fundamentals, Sentiment, Bull/Bear duel, and Risk Officer
+                Rule-based quantitative analysis: Technicals, Macro Fundamentals, Sentiment, Bull/Bear duel, and Risk Officer
               </p>
             </div>
           </div>

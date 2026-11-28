@@ -4,7 +4,7 @@ from datetime import datetime
 
 class AccountCreate(BaseModel):
     nickname: str = ""
-    broker: str = "metaapi"
+    broker: str = "mt5"
     login: str
     password: str
     server: str

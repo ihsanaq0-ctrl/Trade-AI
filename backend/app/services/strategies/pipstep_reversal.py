@@ -54,7 +54,7 @@ class PipStepReversalBot(BaseStrategy):
         comment: str = "PIPSTEP",
         **kwargs
     ):
-        super().__init__(**kwargs)
+        super().__init__()
         self.lots = lots
         self.entry_pips = entry_pips
         self.sl_pips = sl_pips

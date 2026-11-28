@@ -41,8 +41,8 @@ const strategyNames = {
   scalp_fvg: 'Scalp (FVG)',
   signal_strength_hedge: 'Signal Strength Hedge',
   nyao_scalper: 'Nyao Trade Manager',
-  trading_agents: 'TradingAgents AI',
-  ai_committee: 'AI Multi-Agent Desk',
+  trading_agents: 'TradingAgents Committee',
+  ai_committee: 'Multi-Agent Quant Desk',
   pipstep_reversal: 'PipStep Reversal EA'
 }
 
@@ -69,6 +69,8 @@ export default function BotCard({
   color,
   userPlan = 'free',
   isRunning,
+  disabled = false,
+  busy = false,
   runtime,
   onStart,
   onStop,
@@ -215,7 +217,9 @@ export default function BotCard({
       <div>
         <span style={styles.statusDot}></span>
         <span style={styles.statusText}>
-          {isRunning
+          {disabled
+            ? 'Paused by Platform Admin'
+            : isRunning
             ? (runtime?.state ? `Running · ${runtime.state}` : 'Running')
             : isProLocked
             ? 'Locked (Requires Pro Plan)'
@@ -241,19 +245,24 @@ export default function BotCard({
 
       <div style={styles.actions}>
         <button
-          style={{ ...styles.btn, ...styles.startBtn }}
+          type="button"
+          disabled={busy || (disabled && !isRunning)}
+          style={{ ...styles.btn, ...styles.startBtn, opacity: (busy || (disabled && !isRunning)) ? 0.55 : 1, cursor: (busy || (disabled && !isRunning)) ? 'not-allowed' : 'pointer' }}
           onClick={e => {
             e.stopPropagation()
+            if (busy || (disabled && !isRunning)) return
             if (isRunning) onStop()
             else if (isProLocked && onUpgrade) onUpgrade('pro')
             else if (isEliteLocked && onUpgrade) onUpgrade('elite')
             else onStart()
           }}
         >
-          {isRunning ? <Square size={14} /> : (isProLocked || isEliteLocked) ? <Lock size={14} /> : <Play size={14} />}
-          {isRunning ? 'Stop' : isProLocked ? 'Buy Pro ($29)' : isEliteLocked ? 'Elite Soon' : 'Start'}
+          {isRunning ? <Square size={14} /> : (isProLocked || isEliteLocked || disabled) ? <Lock size={14} /> : <Play size={14} />}
+          {busy ? 'Stopping...' : isRunning ? 'Stop' : disabled ? 'Disabled' : isProLocked ? 'Buy Pro ($29)' : isEliteLocked ? 'Elite Soon' : 'Start'}
         </button>
         <button
+          type="button"
+          disabled={busy}
           style={{ ...styles.btn, ...styles.configBtn }}
           onClick={e => {
             e.stopPropagation()

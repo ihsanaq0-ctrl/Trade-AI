@@ -1,8 +1,7 @@
 import { useState, useEffect } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import {
-  Search, Sparkles, Bell, Mail, Moon,
-  Menu, X, Crown
+  Search, Sparkles, Bell, Menu, X, Crown, AlertTriangle, CheckCircle2, Bot as BotIcon
 } from 'lucide-react'
 import api from '../api'
 
@@ -10,6 +9,9 @@ export default function Navbar({ session, userPlan = 'free', onToggleMobileSideb
   const navigate = useNavigate()
   const [searchQuery, setSearchQuery] = useState('')
   const [showAiModal, setShowAiModal] = useState(false)
+  const [showNotifications, setShowNotifications] = useState(false)
+  const [notifications, setNotifications] = useState([])
+  const [notifLoading, setNotifLoading] = useState(false)
   const [copilotData, setCopilotData] = useState({ account: null, positions: [], loading: false })
 
   const userName = session?.user?.user_metadata?.full_name
@@ -35,6 +37,33 @@ export default function Navbar({ session, userPlan = 'free', onToggleMobileSideb
     }
   }, [showAiModal])
 
+  useEffect(() => {
+    if (!showNotifications) return
+    setNotifLoading(true)
+    Promise.all([
+      api.get('/api/markets/active-account').catch(() => null),
+      api.get('/api/bots').catch(() => []),
+    ]).then(([acc, bots]) => {
+      const items = []
+      if (!acc || !acc.connected) {
+        items.push({ id: 'no-acc', level: 'warn', text: 'No MT5 broker account linked. Connect one in Broker Accounts.' })
+      } else if (!acc.terminal_synced) {
+        items.push({ id: 'unsync', level: 'warn', text: `MT5 Desktop is not synced with #${acc.login}.` })
+      } else if (acc.trade_allowed === false || acc.tradeapi_disabled) {
+        items.push({ id: 'algo-off', level: 'warn', text: 'Algo Trading is disabled in MT5 Desktop (press Ctrl+E).' })
+      } else {
+        items.push({ id: 'synced', level: 'ok', text: `MT5 #${acc.login} synced & ready ($${Number(acc.balance || 0).toLocaleString()}).` })
+      }
+      const running = Array.isArray(bots) ? bots.filter(b => b.status === 'running') : []
+      items.push({
+        id: 'bots',
+        level: running.length > 0 ? 'ok' : 'info',
+        text: running.length > 0 ? `${running.length} active bot(s) running.` : 'No automated bots currently running.',
+      })
+      setNotifications(items)
+    }).finally(() => setNotifLoading(false))
+  }, [showNotifications])
+
   const handleSearchSubmit = (e) => {
     e.preventDefault()
     if (searchQuery.trim()) {
@@ -59,6 +88,7 @@ export default function Navbar({ session, userPlan = 'free', onToggleMobileSideb
       {/* Mobile Hamburger & Search Bar */}
       <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flex: 1, maxWidth: '520px' }}>
         <button
+          type="button"
           onClick={onToggleMobileSidebar}
           style={{
             display: 'none',
@@ -133,9 +163,10 @@ export default function Navbar({ session, userPlan = 'free', onToggleMobileSideb
       </div>
 
       {/* Right Controls */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '14px', position: 'relative' }}>
         {/* AI Assistant Button */}
         <button
+          type="button"
           onClick={() => setShowAiModal(true)}
           style={{
             display: 'flex',
@@ -158,21 +189,26 @@ export default function Navbar({ session, userPlan = 'free', onToggleMobileSideb
           <span>AI Assistant</span>
         </button>
 
-        {/* Action Icon Buttons */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-          <button style={{
-            background: '#131722',
-            border: '1px solid #1c2233',
-            width: '38px',
-            height: '38px',
-            borderRadius: '50%',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            color: '#94a3b8',
-            cursor: 'pointer',
-            position: 'relative'
-          }}>
+        {/* System Alerts / Notifications */}
+        <div style={{ position: 'relative' }}>
+          <button
+            type="button"
+            onClick={() => setShowNotifications(v => !v)}
+            aria-label="System notifications"
+            style={{
+              background: showNotifications ? '#1c2438' : '#131722',
+              border: `1px solid ${showNotifications ? '#3b5bf5' : '#1c2233'}`,
+              width: '38px',
+              height: '38px',
+              borderRadius: '50%',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              color: '#94a3b8',
+              cursor: 'pointer',
+              position: 'relative'
+            }}
+          >
             <Bell size={16} />
             <span style={{
               position: 'absolute',
@@ -185,38 +221,59 @@ export default function Navbar({ session, userPlan = 'free', onToggleMobileSideb
             }} />
           </button>
 
-          <button style={{
-            background: '#131722',
-            border: '1px solid #1c2233',
-            width: '38px',
-            height: '38px',
-            borderRadius: '50%',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            color: '#94a3b8',
-            cursor: 'pointer'
-          }}>
-            <Mail size={16} />
-          </button>
-
-          <button style={{
-            background: '#131722',
-            border: '1px solid #1c2233',
-            width: '38px',
-            height: '38px',
-            borderRadius: '50%',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            color: '#94a3b8',
-            cursor: 'pointer'
-          }}>
-            <Moon size={16} />
-          </button>
+          {showNotifications && (
+            <div style={{
+              position: 'absolute',
+              top: '46px',
+              right: 0,
+              width: '320px',
+              background: '#131722',
+              border: '1px solid #252d43',
+              borderRadius: '14px',
+              padding: '14px',
+              boxShadow: '0 16px 40px rgba(0,0,0,0.55)',
+              zIndex: 120
+            }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+                <span style={{ fontSize: '12px', fontWeight: 700, color: '#ffffff' }}>Platform Status Alerts</span>
+                <button
+                  type="button"
+                  onClick={() => setShowNotifications(false)}
+                  style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer' }}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+              {notifLoading ? (
+                <div style={{ fontSize: '12px', color: '#64748b', padding: '10px 0' }}>Checking live status...</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {notifications.map(n => (
+                    <div key={n.id} style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: '8px',
+                      padding: '8px 10px',
+                      borderRadius: '8px',
+                      background: '#0c0e15',
+                      border: '1px solid #1c2233',
+                      fontSize: '12px',
+                      color: '#cbd5e1',
+                      lineHeight: 1.4
+                    }}>
+                      {n.level === 'warn' ? <AlertTriangle size={14} color="#f59e0b" style={{ flexShrink: 0, marginTop: 2 }} />
+                        : n.level === 'ok' ? <CheckCircle2 size={14} color="#10b981" style={{ flexShrink: 0, marginTop: 2 }} />
+                        : <BotIcon size={14} color="#818cf8" style={{ flexShrink: 0, marginTop: 2 }} />}
+                      <span>{n.text}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
-        {/* Plan Upgrade / Status Pill (Clickable to /pricing) */}
+        {/* Plan Upgrade / Status Pill */}
         <Link
           to="/pricing"
           style={{
@@ -240,14 +297,13 @@ export default function Navbar({ session, userPlan = 'free', onToggleMobileSideb
           <span>{plan === 'free' ? 'Upgrade Pro' : planLabel}</span>
         </Link>
 
-        {/* User Profile (Clickable to /profile) */}
+        {/* User Profile */}
         <Link
           to="/profile"
           style={{
             display: 'flex',
             alignItems: 'center',
             gap: '10px',
-            paddingLeft: '10px',
             borderLeft: '1px solid #1c2233',
             textDecoration: 'none',
             padding: '5px 10px',
@@ -320,7 +376,7 @@ export default function Navbar({ session, userPlan = 'free', onToggleMobileSideb
                 <Sparkles size={18} color="#818cf8" />
                 <h3 style={{ fontSize: '16px', fontWeight: 600, color: '#fff', margin: 0 }}>Trade-AI Copilot</h3>
               </div>
-              <button onClick={() => setShowAiModal(false)} style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer' }}>
+              <button type="button" onClick={() => setShowAiModal(false)} style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer' }}>
                 <X size={18} />
               </button>
             </div>
@@ -358,6 +414,7 @@ export default function Navbar({ session, userPlan = 'free', onToggleMobileSideb
 
                 <div style={{ display: 'flex', gap: '10px', marginTop: '4px' }}>
                   <button
+                    type="button"
                     onClick={() => { setShowAiModal(false); navigate('/markets') }}
                     style={{
                       flex: 1,
@@ -374,6 +431,7 @@ export default function Navbar({ session, userPlan = 'free', onToggleMobileSideb
                     Open Terminal Chart
                   </button>
                   <button
+                    type="button"
                     onClick={() => { setShowAiModal(false); navigate('/bot') }}
                     style={{
                       flex: 1,
@@ -397,6 +455,7 @@ export default function Navbar({ session, userPlan = 'free', onToggleMobileSideb
                   No MT5 terminal connected yet. Connect your broker account to view live copilot diagnostics.
                 </p>
                 <button
+                  type="button"
                   onClick={() => { setShowAiModal(false); navigate('/accounts') }}
                   style={{
                     padding: '10px 18px',

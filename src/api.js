@@ -60,7 +60,10 @@ const api = {
       }
       if (err.status) throw err
       if (err.message && (err.message.includes('Failed to fetch') || err.message.includes('NetworkError'))) {
-        throw new Error('Cannot reach backend server (http://127.0.0.1:8002). Is it running?')
+        const msg = import.meta.env.DEV
+          ? 'Cannot reach local backend server (http://127.0.0.1:8002). Start uvicorn to continue.'
+          : 'Cannot reach trading backend service. Please verify the service is online and try again.'
+        throw new Error(msg)
       }
       throw err
     }

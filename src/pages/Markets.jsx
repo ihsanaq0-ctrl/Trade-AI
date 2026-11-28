@@ -1,18 +1,21 @@
 import { useState, useEffect, useCallback } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import {
-  TrendingUp, TrendingDown, Search, Star, AlertCircle,
-  Zap, Layers, RefreshCw, X, Shield, Wallet
+  Search, Star, Zap, Layers, RefreshCw, X, Shield, Wallet
 } from 'lucide-react'
 import ChartModal from '../components/ChartModal'
 import api from '../api'
-import { useToast } from '../components/Toast'
+import { useToast } from '../hooks/useToast'
+import { useVisibilityPolling } from '../hooks/useVisibilityPolling'
+import { categorizeSymbol, formatDisplaySymbol } from '../utils/symbols'
 
 const categories = ['All', 'Forex', 'Crypto', 'Commodities']
 
 export default function Markets({ session }) {
   const toast = useToast()
+  const [searchParams] = useSearchParams()
   const [prices, setPrices] = useState([])
-  const [search, setSearch] = useState('')
+  const [search, setSearch] = useState(() => searchParams.get('search') || '')
   const [category, setCategory] = useState('All')
   const [favorites, setFavorites] = useState(() => {
     try { return JSON.parse(localStorage.getItem('favPairs') || '[]') } catch { return [] }
@@ -20,21 +23,28 @@ export default function Markets({ session }) {
   const [showFavorites, setShowFavorites] = useState(false)
   const [selectedPair, setSelectedPair] = useState(null)
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState(null)
   const [viewTab, setViewTab] = useState('markets') // 'markets' | 'positions'
   const [openPositions, setOpenPositions] = useState([])
   const [loadingPositions, setLoadingPositions] = useState(false)
   const [closingTicket, setClosingTicket] = useState(null)
   const [accountInfo, setAccountInfo] = useState(null)
 
+  useEffect(() => {
+    const q = searchParams.get('search')
+    if (q !== null) setSearch(q)
+    const sym = searchParams.get('symbol')
+    if (sym) {
+      const clean = sym.replace(/[^a-zA-Z0-9]/g, '').toUpperCase()
+      setSelectedPair(prev => (prev?.symbol === clean ? prev : { symbol: clean }))
+    }
+  }, [searchParams])
+
   // 1. Fetch prices from backend
   const fetchPrices = useCallback(async () => {
     try {
       const data = await api.get('/api/markets/prices')
       setPrices(data.prices || [])
-      setError(null)
-    } catch (e) {
-      setError(e.message)
+    } catch {
       setPrices([])
     } finally {
       setLoading(false)
@@ -54,21 +64,14 @@ export default function Markets({ session }) {
     }
   }, [])
 
-  // 3. Fetch account info
-  useEffect(() => {
-    fetchPrices()
-    fetchPositions()
-    api.get('/api/markets/active-account')
-      .then(d => { if (d && d.connected && d.login) setAccountInfo(d); else setAccountInfo(null); })
-      .catch(() => setAccountInfo(null))
+  useVisibilityPolling(fetchPrices, 10000, true)
+  useVisibilityPolling(fetchPositions, 10000, true)
 
-    const priceInterval = setInterval(fetchPrices, 6000)
-    const posInterval = setInterval(fetchPositions, 6000)
-    return () => {
-      clearInterval(priceInterval)
-      clearInterval(posInterval)
-    }
-  }, [fetchPrices, fetchPositions])
+  useEffect(() => {
+    api.get('/api/markets/active-account')
+      .then(d => { if (d && d.connected && d.login) setAccountInfo(d); else setAccountInfo(null) })
+      .catch(() => setAccountInfo(null))
+  }, [session])
 
   // Close position handler
   const handleClosePosition = async (ticket) => {
@@ -90,12 +93,8 @@ export default function Markets({ session }) {
 
   const categorized = prices.map(p => ({
     ...p,
-    displaySymbol: p.symbol.replace(/(.{3})/, '$1/'),
-    category: ['BTC', 'ETH', 'SOL', 'XRP', 'LTC', 'BNB', 'DOGE', 'ADA'].some(c => p.symbol.startsWith(c))
-      ? 'Crypto'
-      : p.symbol.startsWith('X')
-      ? 'Commodities'
-      : 'Forex',
+    displaySymbol: formatDisplaySymbol(p.symbol),
+    category: categorizeSymbol(p.symbol),
   }))
 
   const toggleFavorite = (e, symbol) => {

@@ -3,9 +3,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from app.database import supabase
 from app.middleware import get_current_user, is_owner_or_admin
 from app.schemas.bots import BotCreate, BotUpdate
-from app.services import bot_engine
+from app.services import bot_engine, platform_config
 from uuid import uuid4
-from datetime import datetime
+from datetime import datetime, timezone
 
 router = APIRouter(prefix="/api/bots", tags=["bots"])
 
@@ -48,19 +48,44 @@ async def list_bots(user=Depends(get_current_user)):
 @router.post("")
 async def create_bot(data: BotCreate, user=Depends(get_current_user)):
     try:
-        account_id = data.account_id
+        cfg_platform = await platform_config.get_platform_settings()
+        if cfg_platform["maintenance_mode"] or cfg_platform["kill_switch_active"]:
+            raise HTTPException(
+                status_code=503,
+                detail="Trading operations are currently paused by platform administration.",
+            )
+        clean_strat = (data.strategy or "").strip().lower()
+        if clean_strat in (cfg_platform.get("disabled_strategies") or []):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Strategy '{clean_strat}' is temporarily disabled by platform administration.",
+            )
+        if data.lot_size > cfg_platform["global_max_lot"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Lot size {data.lot_size} exceeds maximum allowed platform cap ({cfg_platform['global_max_lot']}).",
+            )
+
+        account_id = (data.account_id or "").strip() or None
         if not account_id:
             acc_res = await asyncio.to_thread(
                 lambda: supabase.table("accounts").select("id").eq("user_id", user["sub"]).eq("status", "connected").limit(1).execute()
             )
             if acc_res.data:
                 account_id = acc_res.data[0]["id"]
+            else:
+                any_acc = await asyncio.to_thread(
+                    lambda: supabase.table("accounts").select("id").eq("user_id", user["sub"]).limit(1).execute()
+                )
+                if any_acc.data:
+                    account_id = any_acc.data[0]["id"]
 
+        now_iso = datetime.now(timezone.utc).isoformat()
         cfg = dict(data.config or {})
         bot = {
             "id": str(uuid4()),
             "user_id": user["sub"],
-            "account_id": account_id or "",
+            "account_id": account_id,
             "strategy": data.strategy,
             "status": "stopped",
             "pair": data.pair,
@@ -71,8 +96,8 @@ async def create_bot(data: BotCreate, user=Depends(get_current_user)):
             "max_trades": data.max_trades,
             "max_daily_loss": data.max_daily_loss,
             "config": cfg,
-            "created_at": datetime.utcnow().isoformat(),
-            "updated_at": datetime.utcnow().isoformat()
+            "created_at": now_iso,
+            "updated_at": now_iso,
         }
         try:
             result = await asyncio.to_thread(
@@ -119,7 +144,7 @@ async def update_bot(bot_id: str, data: BotUpdate, user=Depends(get_current_user
             merged_cfg["_actual_strategy"] = existing_cfg["_actual_strategy"]
             updates["config"] = merged_cfg
 
-        updates["updated_at"] = datetime.utcnow().isoformat()
+        updates["updated_at"] = datetime.now(timezone.utc).isoformat()
         result = await asyncio.to_thread(
             lambda: supabase.table("bot_settings").update(updates).eq("id", bot_id).eq("user_id", user["sub"]).execute()
         )
@@ -151,6 +176,32 @@ async def start_bot(bot_id: str, user=Depends(get_current_user)):
         if result.data["status"] == "running":
             return {"success": True, "message": "Bot already running"}
 
+        cfg_platform = await platform_config.get_platform_settings()
+        if cfg_platform["kill_switch_active"]:
+            raise HTTPException(
+                status_code=503,
+                detail="Cannot start bot: Emergency Kill Switch is active across the platform.",
+            )
+        if cfg_platform["maintenance_mode"]:
+            raise HTTPException(
+                status_code=503,
+                detail="Cannot start bot: Platform is currently in maintenance mode.",
+            )
+
+        strategy_name = _resolve_strategy_name(result.data)
+        if strategy_name in (cfg_platform.get("disabled_strategies") or []):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Strategy '{strategy_name}' is currently disabled by platform administration.",
+            )
+
+        bot_lot = float(result.data.get("lot_size") or 0.01)
+        if bot_lot > cfg_platform["global_max_lot"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Bot lot size ({bot_lot}) exceeds platform safety limit ({cfg_platform['global_max_lot']}). Lower lot size before starting.",
+            )
+
         def _get_sub():
             return supabase.table("subscriptions").select("plan").eq("user_id", user["sub"]).eq("status", "active").limit(1).execute()
 
@@ -176,32 +227,24 @@ async def start_bot(bot_id: str, user=Depends(get_current_user)):
         elif prof_res.data and prof_res.data[0].get("plan"):
             user_plan = prof_res.data[0]["plan"].lower()
 
-        strategy_name = _resolve_strategy_name(result.data)
+        plan_limits = cfg_platform.get("plan_limits") or {"free": 1, "pro": 3, "elite": 99}
+        max_bots_allowed = int(plan_limits.get(user_plan, 1))
 
-        if user_plan == "free":
+        if user_plan != "elite" or max_bots_allowed < 99:
             running_bots = await asyncio.to_thread(
                 lambda: supabase.table("bot_settings").select("id").eq("user_id", user["sub"]).eq("status", "running").execute()
             )
-            if running_bots.data and len(running_bots.data) >= 1:
+            if running_bots.data and len(running_bots.data) >= max_bots_allowed:
                 raise HTTPException(
                     status_code=403,
-                    detail="Free Tier Limit: You can only run 1 active bot simultaneously. Please stop your running bot or upgrade to Pro."
-                )
-            if strategy_name == "pipstep_reversal":
-                raise HTTPException(
-                    status_code=403,
-                    detail="PipStep Reversal EA requires the Pro Plan. Upgrade to unlock this strategy."
+                    detail=f"{user_plan.title()} Tier Limit: You can only run {max_bots_allowed} active bot(s) simultaneously. Please stop a running bot or upgrade your plan."
                 )
 
-        if user_plan == "pro":
-            running_bots = await asyncio.to_thread(
-                lambda: supabase.table("bot_settings").select("id").eq("user_id", user["sub"]).eq("status", "running").execute()
+        if user_plan == "free" and strategy_name == "pipstep_reversal":
+            raise HTTPException(
+                status_code=403,
+                detail="PipStep Reversal EA requires the Pro Plan. Upgrade to unlock this strategy."
             )
-            if running_bots.data and len(running_bots.data) >= 3:
-                raise HTTPException(
-                    status_code=403,
-                    detail="Pro Plan Limit: You can run up to 3 active bots simultaneously."
-                )
 
         ELITE_ONLY_STRATEGIES = {"trading_agents", "ai_committee", "signal_strength_hedge"}
         if strategy_name in ELITE_ONLY_STRATEGIES and user_plan != "elite":
@@ -213,7 +256,7 @@ async def start_bot(bot_id: str, user=Depends(get_current_user)):
         if not acc_res.data:
             raise HTTPException(
                 status_code=400,
-                detail="Cannot start bot: No connected broker account found. Please connect your broker account in the Portfolio tab first."
+                detail="Cannot start bot: No connected broker account found. Please connect your broker account in the Broker Accounts tab first."
             )
 
         user_acc = acc_res.data[0]
@@ -241,7 +284,7 @@ async def start_bot(bot_id: str, user=Depends(get_current_user)):
                     await bot_engine.stop_bot(dup["id"])
                     await asyncio.to_thread(
                         lambda did=dup["id"]: supabase.table("bot_settings")
-                        .update({"status": "stopped", "updated_at": datetime.utcnow().isoformat()})
+                        .update({"status": "stopped", "updated_at": datetime.now(timezone.utc).isoformat()})
                         .eq("id", did)
                         .eq("user_id", user["sub"])
                         .execute()
@@ -251,13 +294,13 @@ async def start_bot(bot_id: str, user=Depends(get_current_user)):
                 lambda: supabase.table("bot_settings").update({
                     "account_id": user_acc["id"],
                     "status": "running",
-                    "updated_at": datetime.utcnow().isoformat(),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
                 }).eq("id", bot_id).eq("user_id", user["sub"]).execute()
             )
             await bot_engine.start_bot(bot_id)
         except Exception as start_err:
             await asyncio.to_thread(
-                lambda: supabase.table("bot_settings").update({"status": "stopped", "updated_at": datetime.utcnow().isoformat()}).eq("id", bot_id).eq("user_id", user["sub"]).execute()
+                lambda: supabase.table("bot_settings").update({"status": "stopped", "updated_at": datetime.now(timezone.utc).isoformat()}).eq("id", bot_id).eq("user_id", user["sub"]).execute()
             )
             raise HTTPException(status_code=400, detail=f"Failed to start bot engine: {str(start_err)}")
 
@@ -283,7 +326,7 @@ async def stop_bot(bot_id: str, user=Depends(get_current_user)):
     try:
         await bot_engine.stop_bot(bot_id)
         await asyncio.to_thread(
-            lambda: supabase.table("bot_settings").update({"status": "stopped", "updated_at": datetime.utcnow().isoformat()}).eq("id", bot_id).eq("user_id", user["sub"]).execute()
+            lambda: supabase.table("bot_settings").update({"status": "stopped", "updated_at": datetime.now(timezone.utc).isoformat()}).eq("id", bot_id).eq("user_id", user["sub"]).execute()
         )
         return {"success": True, "message": "Bot stopped"}
     except Exception as e:

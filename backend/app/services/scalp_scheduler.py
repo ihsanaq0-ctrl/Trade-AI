@@ -9,7 +9,7 @@ Three exported components used by the bot engine:
 
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pandas as pd
 
@@ -56,13 +56,15 @@ def _resolve_pip_specs(pair: str) -> tuple[float, float]:
     Falls back to sane defaults if MT5 is unreachable.
     """
     try:
-        mod = mt5._ensure_mt5()
-        symbol = mt5._resolve_symbol(pair)
-        info = mod.symbol_info(symbol)
-        if info:
-            tick_size = info.trade_tick_size
-            tick_value = info.trade_tick_value
-            if tick_size and tick_value and tick_size > 0:
+        def _spec_sync():
+            with mt5._mt5_lock:
+                mod = mt5._ensure_mt5()
+                symbol = mt5._resolve_symbol(pair)
+                info = mod.symbol_info(symbol)
+                return (info.trade_tick_size, info.trade_tick_value) if info else (None, None)
+
+        tick_size, tick_value = _spec_sync()
+        if tick_size and tick_value and tick_size > 0:
                 # 1 pip = 10 ticks on most brokers (5-digit quotes, 3-digit JPY,
                 # 3-digit gold like this broker's 0.001 tick). BUT some brokers
                 # quote gold at 2 decimals with tick_size=0.01 (1 tick per pip) —
@@ -88,8 +90,7 @@ def _resolve_pip_specs(pair: str) -> tuple[float, float]:
                     pip_value = min(max(raw_pip_value, 1.0), 12.0)
                 return pip_value, pip_size
     except Exception as e:
-
-        _logger.error(f'Database operation failed: {e}')
+        _logger.error(f"Error reading symbol specs: {e}")
 
     # Fallbacks if MT5 unreachable. NOTE: the base symbol check must test the
     # BASE of the pair (strip any broker suffix and trailing quote currency).
@@ -120,28 +121,28 @@ async def _execute_enter(signal: dict, bot_id: str, user_id: str | None, pair: s
         )
 
         if order and order.get("success"):
-            # Columns match the LIVE trades schema; id is required (no default)
-            from uuid import uuid4
-            record = {
-                "id": str(uuid4()),
-                "user_id": user_id or "",
-                "bot_id": bot_id,
-                "strategy": "scalp_fvg",
-                "symbol": pair,
-                "direction": signal['direction'].lower(),
-                "volume": lot_size,
-                "open_price": order.get("price", 0),
-                "stop_loss": signal.get('stop_loss'),
-                "take_profit": signal.get('take_profit'),
-                "status": "open",
-                "reason": signal.get('reason', ''),
-                "opened_at": datetime.utcnow().isoformat(),
-                "ticket": str(order.get("ticket")),
-            }
-            try:
-                supabase.table("trades").insert(record).execute()
-            except Exception as e:
-                _logger.warning(f"[scalp_fvg {bot_id}] DB insert failed: {e}")
+            if user_id:
+                from uuid import uuid4
+                record = {
+                    "id": str(uuid4()),
+                    "user_id": user_id,
+                    "bot_id": bot_id,
+                    "strategy": "scalp_fvg",
+                    "symbol": pair,
+                    "direction": signal['direction'].lower(),
+                    "volume": lot_size,
+                    "open_price": order.get("price", 0),
+                    "stop_loss": signal.get('stop_loss'),
+                    "take_profit": signal.get('take_profit'),
+                    "status": "open",
+                    "reason": signal.get('reason', ''),
+                    "opened_at": datetime.now(timezone.utc).isoformat(),
+                    "ticket": str(order.get("ticket")),
+                }
+                try:
+                    await asyncio.to_thread(lambda r=record: supabase.table("trades").insert(r).execute())
+                except Exception as e:
+                    _logger.warning(f"[scalp_fvg {bot_id}] DB insert failed: {e}")
 
             return {"success": True, "action": "ENTER", "ticket": order.get("ticket")}
 
@@ -169,17 +170,18 @@ async def _execute_close_and_reverse(signal: dict, bot_id: str, user_id: str | N
         _logger.warning(f"[scalp_fvg {bot_id}] Close of {close_ticket} failed: {close_result.get('error')}")
         # Continue anyway — try to open the new position
 
-    # Mark the old trade as closed in DB (no 'ticket' column in live schema —
-    # match by bot + symbol + open status)
     try:
-        supabase.table("trades").update({
-            "status": "closed",
-            "closed_at": datetime.utcnow().isoformat(),
-            "close_price": close_result.get("price", 0),
-        }).eq("ticket", str(close_ticket)).execute()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        c_price = close_result.get("price", 0)
+        await asyncio.to_thread(
+            lambda: supabase.table("trades").update({
+                "status": "closed",
+                "closed_at": now_iso,
+                "close_price": c_price,
+            }).eq("ticket", str(close_ticket)).execute()
+        )
     except Exception as e:
-
-        _logger.error(f'Database operation failed: {e}')
+        _logger.error(f"Database operation failed: {e}")
 
     # Step 2: Open new position
     order = await mt5.place_order(
@@ -192,29 +194,28 @@ async def _execute_close_and_reverse(signal: dict, bot_id: str, user_id: str | N
     )
 
     if order and order.get("success"):
-        # Columns match the LIVE trades schema; id is required (no default)
-        from uuid import uuid4
-        record = {
-            "id": str(uuid4()),
-            "user_id": user_id or "",
-            "bot_id": bot_id,
-            "strategy": "scalp_fvg",
-            "symbol": pair,
-            "direction": signal['direction'].lower(),
-            "volume": lot_size,
-            "open_price": order.get("price", 0),
-            "stop_loss": signal.get('stop_loss'),
-            "take_profit": signal.get('take_profit'),
-            "status": "open",
-            "reason": signal.get('reason', ''),
-            "opened_at": datetime.utcnow().isoformat(),
-            "ticket": str(order.get("ticket")),
-        }
-        try:
-            supabase.table("trades").insert(record).execute()
-        except Exception as e:
-
-            _logger.error(f'Database operation failed: {e}')
+        if user_id:
+            from uuid import uuid4
+            record = {
+                "id": str(uuid4()),
+                "user_id": user_id,
+                "bot_id": bot_id,
+                "strategy": "scalp_fvg",
+                "symbol": pair,
+                "direction": signal['direction'].lower(),
+                "volume": lot_size,
+                "open_price": order.get("price", 0),
+                "stop_loss": signal.get('stop_loss'),
+                "take_profit": signal.get('take_profit'),
+                "status": "open",
+                "reason": signal.get('reason', ''),
+                "opened_at": datetime.now(timezone.utc).isoformat(),
+                "ticket": str(order.get("ticket")),
+            }
+            try:
+                await asyncio.to_thread(lambda r=record: supabase.table("trades").insert(r).execute())
+            except Exception as e:
+                _logger.error(f"Database operation failed: {e}")
 
         return {"success": True, "action": "CLOSE_AND_REVERSE", "ticket": order.get("ticket")}
 
@@ -243,31 +244,40 @@ async def _execute_stop_trading(signal: dict, bot_id: str, pair: str = None) -> 
                 _logger.warning(f"[scalp_fvg {bot_id}] Emergency closed position {p['ticket']} at {close_result.get('price')}")
                 # Mark closed in DB (no 'ticket' column — match by bot+symbol+open)
                 try:
-                    supabase.table("trades").update({
-                        "status": "closed",
-                        "closed_at": datetime.utcnow().isoformat(),
-                        "close_price": close_result.get("price", 0),
-                    }).eq("ticket", str(p["ticket"])).execute()
+                    tkt_str = str(p["ticket"])
+                    c_price = close_result.get("price", 0)
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    await asyncio.to_thread(
+                        lambda tkt=tkt_str, cp=c_price, ts=now_iso: supabase.table("trades").update({
+                            "status": "closed",
+                            "closed_at": ts,
+                            "close_price": cp,
+                        }).eq("ticket", tkt).execute()
+                    )
                 except Exception as e:
-
-                    _logger.error(f'Database operation failed: {e}')
+                    _logger.error(f"Database operation failed: {e}")
     except Exception as close_err:
         _logger.error(f"[scalp_fvg {bot_id}] Emergency close error: {close_err}")
 
     # Log event to Supabase
     try:
-        supabase.table("bot_events").insert({
-            "bot_id": bot_id,
-            "event_type": "drawdown_halt",
-            "message": reason,
-            "positions_closed": len(closed_tickets),
-            "created_at": datetime.utcnow().isoformat(),
-        }).execute()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await asyncio.to_thread(
+            lambda: supabase.table("bot_events").insert({
+                "bot_id": bot_id,
+                "event_type": "drawdown_halt",
+                "message": reason,
+                "positions_closed": len(closed_tickets),
+                "created_at": now_iso,
+            }).execute()
+        )
 
-        supabase.table("bot_settings").update({
-            "status": "stopped",
-            "updated_at": datetime.utcnow().isoformat(),
-        }).eq("id", bot_id).execute()
+        await asyncio.to_thread(
+            lambda: supabase.table("bot_settings").update({
+                "status": "stopped",
+                "updated_at": now_iso,
+            }).eq("id", bot_id).execute()
+        )
     except Exception as e:
         _logger.error(f"[scalp_fvg {bot_id}] Failed to persist stop: {e}")
 
@@ -319,7 +329,9 @@ async def monitor_breakeven(bot_id: str, bot_instance: ScalpModeBot,
     try:
         while True:
             # Fetch bot config to get the pair and check if still running
-            result = supabase.table("bot_settings").select("pair,status").eq("id", bot_id).single().execute()
+            result = await asyncio.to_thread(
+                lambda: supabase.table("bot_settings").select("pair,status").eq("id", bot_id).single().execute()
+            )
             if not result.data or result.data.get("status") != "running":
                 _logger.info(f"[breakeven {bot_id}] Bot no longer running, stopping monitor")
                 break
@@ -416,11 +428,11 @@ async def run_scheduler_cycle(bot_id: str, bot_instance: ScalpModeBot,
     # — feeds the daily-loss cap (max_daily_loss_pct of live balance).
     realized_pnl_today = 0.0
     try:
-        from datetime import datetime as _dt
-        from datetime import timezone as _tz
-        day_start = _dt.now(_tz.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-        closed = supabase.table("trades").select("profit").eq("bot_id", bot_id) \
+        day_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        closed = await asyncio.to_thread(
+            lambda: supabase.table("trades").select("profit").eq("bot_id", bot_id)
             .eq("status", "closed").gte("closed_at", day_start).execute()
+        )
         realized_pnl_today = sum(float(t.get("profit") or 0) for t in (closed.data or []))
         bot_instance.realized_pnl_today = realized_pnl_today
     except Exception as e:
@@ -493,7 +505,7 @@ async def run_scheduler_cycle(bot_id: str, bot_instance: ScalpModeBot,
     # 3. Resolve pip value from REAL MT5 symbol specs (tick value / tick size).
     #    Hardcoding pip values (10.0 for EURUSD, 0.1 for XAU) breaks gold and
     #    crypto — XAUUSD has 2-decimal prices and a different contract size.
-    pip_value_per_lot, pip_size = _resolve_pip_specs(pair)
+    pip_value_per_lot, pip_size = await asyncio.to_thread(_resolve_pip_specs, pair)
 
     # 4. Generate signal
     signal = bot_instance.generate_signal(

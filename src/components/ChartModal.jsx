@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { createChart, CandlestickSeries } from 'lightweight-charts'
 import {
-  X, TrendingUp, TrendingDown, RefreshCw, Shield, Zap,
+  X, TrendingUp, TrendingDown, RefreshCw, Shield,
   CheckCircle2, AlertCircle, ChevronDown, ChevronUp, Plus, Minus,
   Layers, Wallet, ArrowUpRight, ArrowDownRight
 } from 'lucide-react'
 import api from '../api'
-import { useToast } from './Toast'
+import { useToast } from '../hooks/useToast'
+import { useVisibilityPolling } from '../hooks/useVisibilityPolling'
+import { categorizeSymbol, formatDisplaySymbol } from '../utils/symbols'
 
 const timeframes = ['M1', 'M5', 'M15', 'H1', 'H4', 'D1']
 const allPairs = [
@@ -85,11 +87,20 @@ export default function ChartModal({ pair, session, onClose }) {
   const rawSymbol = selectedSymbol || pair?.symbol || 'EURUSD'
   const symbol = rawSymbol.replace(/[^a-zA-Z0-9]/g, '').toUpperCase()
 
+  const symbolCategory = categorizeSymbol(symbol)
   const isJpy = symbol.includes('JPY')
-  const isCrypto = ['BTC', 'ETH', 'SOL', 'XRP', 'BNB', 'DOGE', 'ADA'].some(c => symbol.startsWith(c))
-  const isMetal = symbol.startsWith('XAU') || symbol.startsWith('XAG') || symbol.includes('GOLD') || symbol.includes('SILVER')
+  const isCrypto = symbolCategory === 'Crypto'
+  const isMetal = symbolCategory === 'Commodities'
   const decimals = (isCrypto || isMetal) ? 2 : isJpy ? 3 : 5
   const pipMultiplier = isJpy ? 100 : isCrypto ? 1 : isMetal ? 10 : 10000
+
+  const [usingFallbackCandles, setUsingFallbackCandles] = useState(false)
+  const liveBidRef = useRef(liveBid)
+  const lastChartBarRef = useRef(null)
+
+  useEffect(() => {
+    liveBidRef.current = liveBid
+  }, [liveBid])
 
   const toFixed = (v) => (v !== null && v !== undefined && !isNaN(v)) ? Number(v).toFixed(decimals) : '--'
 
@@ -119,33 +130,37 @@ export default function ChartModal({ pair, session, onClose }) {
       .finally(() => setLoadingPositions(false))
   }, [symbol])
 
-  useEffect(() => {
-    fetchPositions()
-    const posTimer = setInterval(fetchPositions, 5000)
-    return () => clearInterval(posTimer)
-  }, [fetchPositions])
+  useVisibilityPolling(fetchPositions, 5000, Boolean(symbol))
 
   // 3. Fetch candles from MT5
   useEffect(() => {
     if (!symbol) return
     setLoading(true)
     setChartError(false)
+    setUsingFallbackCandles(false)
+
+    const defaultFallbackPrice = () => (
+      symbol.includes('JPY') ? 154.5 : isCrypto ? 68500 : isMetal ? 2650 : 1.1025
+    )
 
     api.get(`/api/markets/candles?symbol=${symbol}&timeframe=${activeTimeframe}&count=150`, { timeout: 8000 })
       .then(d => {
         if (d && Array.isArray(d.candles) && d.candles.length > 0) {
           setCandles(d.candles)
+          setUsingFallbackCandles(false)
         } else {
-          const fallbackPrice = liveBid || (symbol.includes('JPY') ? 154.5 : symbol.includes('BTC') ? 68500 : symbol.includes('XAU') ? 2650 : 1.1025)
+          const fallbackPrice = liveBidRef.current || defaultFallbackPrice()
           setCandles(generateFallbackCandles(fallbackPrice, activeTimeframe, 120))
+          setUsingFallbackCandles(true)
         }
       })
       .catch(() => {
-        const fallbackPrice = liveBid || 1.1025
+        const fallbackPrice = liveBidRef.current || defaultFallbackPrice()
         setCandles(generateFallbackCandles(fallbackPrice, activeTimeframe, 120))
+        setUsingFallbackCandles(true)
       })
       .finally(() => setLoading(false))
-  }, [symbol, activeTimeframe])
+  }, [symbol, activeTimeframe, isCrypto, isMetal])
 
   // 4. Lightweight Charts render
   useEffect(() => {
@@ -227,37 +242,12 @@ export default function ChartModal({ pair, session, onClose }) {
         chart.timeScale().fitContent()
 
         const last = chartData[chartData.length - 1]
+        lastChartBarRef.current = last
         setLastPrice(last.close)
         setPriceUp(last.close >= last.open)
+      } else {
+        lastChartBarRef.current = null
       }
-
-      // Live price polling
-      const interval = setInterval(() => {
-        api.get('/api/markets/prices', { timeout: 3000 })
-          .then(d => {
-            const priceData = (d.prices || []).find(p => p.symbol.replace(/[^a-zA-Z0-9]/g, '') === symbol)
-            if (priceData) {
-              setLiveBid(priceData.bid)
-              setLiveAsk(priceData.ask)
-              setLiveSpread(priceData.spread)
-
-              if (chartData.length > 0 && seriesRef.current) {
-                const mid = (priceData.bid + priceData.ask) / 2
-                const last = chartData[chartData.length - 1]
-                seriesRef.current.update({
-                  time: last.time,
-                  open: last.open,
-                  high: Math.max(last.high, mid),
-                  low: Math.min(last.low, mid),
-                  close: mid,
-                })
-                setLastPrice(mid)
-                setPriceUp(mid >= last.open)
-              }
-            }
-          })
-          .catch(() => {})
-      }, 3000)
 
       const handleResize = () => {
         if (chartRef.current && chartInstanceRef.current) {
@@ -268,7 +258,7 @@ export default function ChartModal({ pair, session, onClose }) {
       setChartError(false)
 
       return () => {
-        clearInterval(interval)
+        lastChartBarRef.current = null
         window.removeEventListener('resize', handleResize)
         if (chartInstanceRef.current) {
           chartInstanceRef.current.remove()
@@ -280,12 +270,45 @@ export default function ChartModal({ pair, session, onClose }) {
       console.error('Chart render error:', e)
       setChartError(true)
     }
-  }, [candles, symbol])
+  }, [candles])
+
+  // Live price polling (pauses automatically when tab is hidden)
+  const pollLivePrice = useCallback(() => {
+    if (!symbol) return
+    api.get('/api/markets/prices', { timeout: 3000 })
+      .then(d => {
+        const priceData = (d.prices || []).find(p => p.symbol.replace(/[^a-zA-Z0-9]/g, '') === symbol)
+        if (priceData) {
+          setLiveBid(priceData.bid)
+          setLiveAsk(priceData.ask)
+          setLiveSpread(priceData.spread)
+
+          const last = lastChartBarRef.current
+          if (last && seriesRef.current) {
+            const mid = (priceData.bid + priceData.ask) / 2
+            const updatedBar = {
+              time: last.time,
+              open: last.open,
+              high: Math.max(last.high, mid),
+              low: Math.min(last.low, mid),
+              close: mid,
+            }
+            lastChartBarRef.current = updatedBar
+            seriesRef.current.update(updatedBar)
+            setLastPrice(mid)
+            setPriceUp(mid >= last.open)
+          }
+        }
+      })
+      .catch(() => {})
+  }, [symbol])
+
+  useVisibilityPolling(pollLivePrice, 3000, Boolean(symbol))
 
   // --- MANUAL TRADE EXECUTION HANDLER ---
   const handleExecuteTrade = async (type) => {
     if (!accountInfo || !accountInfo.connected || !accountInfo.login) {
-      toast.error('No trading account connected. Please connect your broker account in the Portfolio tab before executing trades.')
+      toast.error('No trading account connected. Please connect your broker account in the Broker Accounts tab before executing trades.')
       return
     }
     if (!accountInfo.terminal_synced) {
@@ -488,7 +511,7 @@ export default function ChartModal({ pair, session, onClose }) {
                 >
                   {allPairs.map(s => (
                     <option key={s} value={s} style={{ background: '#0d1117', color: '#fff' }}>
-                      {s.replace(/(.{3})/, '$1/')}
+                      {formatDisplaySymbol(s)}
                     </option>
                   ))}
                 </select>
@@ -513,7 +536,7 @@ export default function ChartModal({ pair, session, onClose }) {
               </div>
 
               <div style={{ fontSize: '11px', color: '#64748b', display: 'flex', gap: '8px' }}>
-                <span>{isCrypto ? 'Crypto Asset' : symbol.startsWith('X') ? 'Commodity' : 'Forex Major'}</span>
+                <span>{symbolCategory === 'Crypto' ? 'Crypto Asset' : symbolCategory === 'Commodities' ? 'Commodity' : 'Forex'}</span>
                 <span>•</span>
                 <span style={{ color: accountInfo?.terminal_synced ? '#10b981' : '#f59e0b' }}>
                   {accountInfo?.terminal_synced ? 'Live Terminal Synced' : accountInfo?.connected ? 'Account Linked (Desktop Not Synced)' : 'Live Chart Feed (No Account Linked)'}
@@ -531,8 +554,8 @@ export default function ChartModal({ pair, session, onClose }) {
               }}>
                 {toFixed(lastPrice || displayBid)}
               </div>
-              <div style={{ fontSize: '11px', color: '#64748b', fontWeight: 600 }}>
-                {activeTimeframe} • Live Feed
+              <div style={{ fontSize: '11px', color: usingFallbackCandles ? '#f59e0b' : '#64748b', fontWeight: 600 }}>
+                {activeTimeframe} • {usingFallbackCandles ? 'Simulated Demo Bars (MT5 Offline)' : 'Live Feed'}
               </div>
             </div>
           </div>
@@ -1116,7 +1139,7 @@ export default function ChartModal({ pair, session, onClose }) {
                 </span>
               ) : (
                 <span style={{ color: '#f59e0b' }}>
-                  No MT5 account connected. Go to <strong>Portfolio</strong> tab to connect your trading account before executing orders.
+                  No MT5 account connected. Go to <strong>Broker Accounts</strong> tab to connect your trading account before executing orders.
                 </span>
               )}
             </div>

@@ -1,23 +1,29 @@
-import { NavLink, Link, useNavigate, useLocation } from 'react-router-dom'
+import { useState } from 'react'
+import { NavLink, Link, useLocation } from 'react-router-dom'
 import {
   LayoutDashboard, Briefcase, TrendingUp,
-  BarChart2, Sparkles, HelpCircle,
+  BarChart2, Sparkles, HelpCircle, ShieldCheck,
   Settings, LogOut, X, Crown, ArrowUpRight
 } from 'lucide-react'
-import { supabase } from '../supabase'
+import { useLogout } from '../hooks/useLogout'
 
 const primaryNav = [
   { path: '/dashboard', icon: LayoutDashboard, label: 'Dashboard' },
-  { path: '/accounts', icon: Briefcase, label: 'Portfolio' },
+  { path: '/accounts', icon: Briefcase, label: 'Broker Accounts' },
   { path: '/markets', icon: TrendingUp, label: 'Markets' },
   { path: '/analytics', icon: BarChart2, label: 'Analytics' },
   { path: '/bot', icon: Sparkles, label: 'AI Bots' },
   { path: '/pricing', icon: Crown, label: 'Plans & Upgrade' },
 ]
 
-export default function Sidebar({ session, userPlan = 'free', mobileOpen, onCloseMobile }) {
-  const navigate = useNavigate()
+export default function Sidebar({ session, userPlan = 'free', isOwner = false, mobileOpen, onCloseMobile }) {
   const location = useLocation()
+  const handleLogout = useLogout(session)
+  const [showHelpModal, setShowHelpModal] = useState(false)
+
+  const navItems = isOwner
+    ? [...primaryNav, { path: '/ops-console', icon: ShieldCheck, label: 'Ops Console' }]
+    : primaryNav
 
   const plan = (userPlan || 'free').toLowerCase()
   const planMeta = plan === 'elite'
@@ -47,24 +53,8 @@ export default function Sidebar({ session, userPlan = 'free', mobileOpen, onClos
         cta: 'Upgrade to Pro'
       }
 
-  const handleLogout = async () => {
-    try {
-      const uid = session?.user?.id
-      if (uid) {
-        localStorage.removeItem(`trade_profile_name_${uid}`)
-        localStorage.removeItem(`trade_bot_risk_defaults_${uid}`)
-      }
-      localStorage.removeItem('trade_profile_name')
-      localStorage.removeItem('favPairs')
-      localStorage.removeItem('tradeai_active_uid')
-    } catch {}
-    await supabase.auth.signOut()
-    navigate('/login')
-  }
-
   return (
     <>
-      {/* Mobile Backdrop */}
       {mobileOpen && (
         <div
           onClick={onCloseMobile}
@@ -138,6 +128,7 @@ export default function Sidebar({ session, userPlan = 'free', mobileOpen, onClos
           </div>
 
           <button
+            type="button"
             onClick={onCloseMobile}
             className="mobile-close-btn"
             style={{
@@ -147,6 +138,7 @@ export default function Sidebar({ session, userPlan = 'free', mobileOpen, onClos
               color: '#94a3b8',
               cursor: 'pointer'
             }}
+            aria-label="Close sidebar"
           >
             <X size={20} />
           </button>
@@ -154,7 +146,7 @@ export default function Sidebar({ session, userPlan = 'free', mobileOpen, onClos
 
         {/* Navigation Menu */}
         <nav style={{ flex: 1, padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: '3px' }}>
-          {primaryNav.map(({ path, icon: Icon, label }) => {
+          {navItems.map(({ path, icon: Icon, label }) => {
             const isCurrent = location.pathname === path.split('?')[0] && (
               !path.includes('?') || location.search === path.substring(path.indexOf('?'))
             )
@@ -269,7 +261,8 @@ export default function Sidebar({ session, userPlan = 'free', mobileOpen, onClos
           gap: '2px'
         }}>
           <button
-            onClick={() => window.open('https://t.me/tradeaipro', '_blank')}
+            type="button"
+            onClick={() => setShowHelpModal(true)}
             style={{
               display: 'flex',
               alignItems: 'center',
@@ -294,7 +287,7 @@ export default function Sidebar({ session, userPlan = 'free', mobileOpen, onClos
             }}
           >
             <HelpCircle size={16} />
-            <span>Help &amp; Support</span>
+            <span>Help &amp; Quick Guide</span>
           </button>
 
           <NavLink
@@ -318,6 +311,7 @@ export default function Sidebar({ session, userPlan = 'free', mobileOpen, onClos
           </NavLink>
 
           <button
+            type="button"
             onClick={handleLogout}
             style={{
               display: 'flex',
@@ -346,6 +340,58 @@ export default function Sidebar({ session, userPlan = 'free', mobileOpen, onClos
           </button>
         </div>
       </aside>
+
+      {/* Quick Help Modal */}
+      {showHelpModal && (
+        <div
+          onClick={() => setShowHelpModal(false)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0,0,0,0.68)',
+            backdropFilter: 'blur(4px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px',
+            zIndex: 9999
+          }}
+        >
+          <div
+            onClick={e => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: '480px',
+              background: '#131722',
+              border: '1px solid #252d43',
+              borderRadius: '16px',
+              padding: '24px',
+              color: '#f8fafc',
+              boxShadow: '0 24px 48px rgba(0,0,0,0.6)'
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <HelpCircle size={18} color="#3b5bf5" />
+                <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 700 }}>Trade-AI Quick Start Guide</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowHelpModal(false)}
+                style={{ background: 'none', border: 'none', color: '#64748b', cursor: 'pointer' }}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <ol style={{ margin: 0, paddingLeft: '18px', color: '#cbd5e1', fontSize: '13px', lineHeight: 1.7 }}>
+              <li>Open MetaTrader 5 Desktop and log into your broker account.</li>
+              <li>Enable <strong>Algo Trading</strong> in the MT5 toolbar (<code>Ctrl+E</code>) so bots can place orders.</li>
+              <li>Go to <strong>Broker Accounts</strong> in this app, register the matching login/server, and click <strong>Connect</strong>.</li>
+              <li>Open <strong>AI Bots</strong> to configure pairs, risk limits, and start strategies, or use <strong>Markets</strong> for manual execution.</li>
+            </ol>
+          </div>
+        </div>
+      )}
     </>
   )
 }
